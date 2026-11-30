@@ -181,18 +181,23 @@ inline bool sensor_driver_bind_data(
     if (!config.entity.empty()) sensor_driver_register_local_value(slot, config);
     return true;
   }
-  if (is_text_sensor_card(config)) {
-    if (!config.sensor.empty()) {
-      subscribe_sensor_text_card_value(
-        slot.text_lbl, config, slot.btn, sensor_active_color_enabled(config),
-        palette.on_val, true, palette.custom_background ? palette.surface_sensor_val : UINT32_MAX);
-    }
-    return true;
-  }
+  const bool text = is_text_sensor_card(config);
   if (!config.sensor.empty()) {
+    auto colors = sensor_color_rules(config.options);
+    const bool conditional = !colors.rules.empty();
+    const bool active = !conditional && sensor_active_color_enabled(config);
+    const bool independent = config.precision == "icon" || config.precision == "time" ||
+      (!colors.entity.empty() && colors.entity != config.sensor);
+    uint32_t background = palette.custom_background ? palette.surface_sensor_val : UINT32_MAX;
+    if (conditional && colors.fallback) {
+      const bool theme = *colors.fallback == UINT32_MAX;
+      background = theme ? UINT32_MAX : current_grid_correct_color(*colors.fallback);
+      apply_sensor_background(slot.btn,
+        theme ? current_grid_sensor_surface_color() : background, !theme);
+    }
+
     if (config.precision == "icon") {
-      subscribe_sensor_icon_state(
-        slot.btn, slot.icon_lbl, config, sensor_active_color_enabled(config));
+      subscribe_sensor_icon_state(slot.btn, slot.icon_lbl, config, active);
     } else if (config.precision == "time") {
       TimeSensorCtx *time = slot.config == nullptr
         ? grid_delete_with_owner(slot.btn, new TimeSensorCtx())
@@ -204,12 +209,21 @@ inline bool sensor_driver_bind_data(
         cfg_option_value(config.options, SENSOR_TIME_UNIT_OPTION),
         col_span > 1 ? 2 : 1);
     } else {
-      subscribe_sensor_value(
-        slot.sensor_lbl, config.sensor, parse_precision(config.precision),
-        slot.unit_lbl, config.unit, slot.btn,
-        sensor_active_color_enabled(config), palette.on_val, true, palette.custom_background ? palette.surface_sensor_val : UINT32_MAX);
+      auto displayed_rules = independent ? std::vector<SensorColorRule>() : std::move(colors.rules);
+      if (text) {
+        subscribe_sensor_text_card_value(slot.text_lbl, config, slot.btn, active,
+          palette.on_val, true, background, std::move(displayed_rules));
+      } else {
+        subscribe_sensor_value(slot.sensor_lbl, config.sensor, parse_precision(config.precision),
+          slot.unit_lbl, config.unit, slot.btn, active, palette.on_val, true, background,
+          std::move(displayed_rules));
+      }
     }
-    if (config.label.empty()) subscribe_friendly_name(slot.text_lbl, config.sensor);
+    if (independent && conditional) {
+      if (colors.entity.empty()) colors.entity = config.sensor;
+      subscribe_sensor_color_rules(slot.btn, std::move(colors), background);
+    }
+    if (!text && config.label.empty()) subscribe_friendly_name(slot.text_lbl, config.sensor);
   }
   return true;
 }

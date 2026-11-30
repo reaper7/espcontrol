@@ -126,6 +126,7 @@ export function createAppStateEventHandlersFeature(
     const createSseHandlers: SseHandlerFactory = () => {
         return {
             "text-button_order": function (this: any, val?: any) {
+                if (state.nativePageSnapshotLoaded || state.nativeHasNestedPages) return;
                 if (gridPreviewBlockedByRotationStartup() || state.screenRotationInitialFallbackActive) {
                     runtime.orderReceived = !!(val && val.trim());
                     state.pendingButtonOrderRaw = val;
@@ -136,6 +137,7 @@ export function createAppStateEventHandlersFeature(
                 applyButtonOrderValue(val);
             },
             "text-button_on_color": function (this: any, val?: any) {
+                if (state.nativePageSnapshotLoaded || state.nativeHasNestedPages) return;
                 state.onColor = val;
                 syncColorUi();
                 renderPreview();
@@ -265,6 +267,10 @@ export function createAppStateEventHandlersFeature(
             },
             "switch-screen_saver__cover_art_playback_control": function (this: any, val?: any, d?: any) {
                 state.coverArtPlaybackControlOn = d.value === true || val === "ON";
+                syncCoverArtScreensaverUi();
+            },
+            "switch-screen_saver__cover_art_track_controls": function (this: any, val?: any, d?: any) {
+                state.coverArtTrackControlsOn = d.value === true || val === "ON";
                 syncCoverArtScreensaverUi();
             },
             "switch-screen_saver__cover_art": function (this: any, val?: any, d?: any) {

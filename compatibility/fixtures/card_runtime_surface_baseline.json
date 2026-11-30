@@ -2,6 +2,134 @@
   "baselineVersion": 1,
   "cases": [
     {
+      "name": "flights: current in area",
+      "sourceKind": "contract",
+      "sourceType": "flights",
+      "mode": "current in area",
+      "canonicalType": "flights",
+      "web": {
+        "registration": "flights",
+        "picker": {
+          "main": true,
+          "subpage": true,
+          "infoOnly": true
+        },
+        "preview": {
+          "available": true,
+          "fingerprint": "953be8cb6acf64d9"
+        }
+      },
+      "firmware": {
+        "family": "FLIGHTS"
+      },
+      "lifecycle": {
+        "subscriptions": [
+          "state",
+          "attributes"
+        ],
+        "actions": [
+          "none"
+        ],
+        "modalOwner": "none"
+      }
+    },
+    {
+      "name": "flights: legacy units",
+      "sourceKind": "contract",
+      "sourceType": "flights",
+      "mode": "legacy units",
+      "canonicalType": "flights",
+      "web": {
+        "registration": "flights",
+        "picker": {
+          "main": true,
+          "subpage": true,
+          "infoOnly": true
+        },
+        "preview": {
+          "available": true,
+          "fingerprint": "953be8cb6acf64d9"
+        }
+      },
+      "firmware": {
+        "family": "FLIGHTS"
+      },
+      "lifecycle": {
+        "subscriptions": [
+          "state",
+          "attributes"
+        ],
+        "actions": [
+          "none"
+        ],
+        "modalOwner": "none"
+      }
+    },
+    {
+      "name": "flights: entered area",
+      "sourceKind": "contract",
+      "sourceType": "flights",
+      "mode": "entered area",
+      "canonicalType": "flights",
+      "web": {
+        "registration": "flights",
+        "picker": {
+          "main": true,
+          "subpage": true,
+          "infoOnly": true
+        },
+        "preview": {
+          "available": true,
+          "fingerprint": "d8788b71bd01718e"
+        }
+      },
+      "firmware": {
+        "family": "FLIGHTS"
+      },
+      "lifecycle": {
+        "subscriptions": [
+          "state",
+          "attributes"
+        ],
+        "actions": [
+          "none"
+        ],
+        "modalOwner": "none"
+      }
+    },
+    {
+      "name": "flights: exited area with sensor title and custom icon",
+      "sourceKind": "contract",
+      "sourceType": "flights",
+      "mode": "exited area with sensor title and custom icon",
+      "canonicalType": "flights",
+      "web": {
+        "registration": "flights",
+        "picker": {
+          "main": true,
+          "subpage": true,
+          "infoOnly": true
+        },
+        "preview": {
+          "available": true,
+          "fingerprint": "cc4072d3d335ef23"
+        }
+      },
+      "firmware": {
+        "family": "FLIGHTS"
+      },
+      "lifecycle": {
+        "subscriptions": [
+          "state",
+          "attributes"
+        ],
+        "actions": [
+          "none"
+        ],
+        "modalOwner": "none"
+      }
+    },
+    {
       "name": "timer: countdown",
       "sourceKind": "contract",
       "sourceType": "timer",
@@ -2534,7 +2662,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "58e3575a5df11b2d"
+          "fingerprint": "82ea6c499477a3a0"
         }
       },
       "firmware": {
@@ -2560,7 +2688,7 @@
         "registration": "subpage",
         "picker": {
           "main": true,
-          "subpage": false,
+          "subpage": true,
           "infoOnly": false
         },
         "preview": {
@@ -2659,7 +2787,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "5386e6d46ec1d742"
+          "fingerprint": "901d7af13a566dd3"
         }
       },
       "firmware": {
@@ -2691,7 +2819,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "5386e6d46ec1d742"
+          "fingerprint": "901d7af13a566dd3"
         }
       },
       "firmware": {
@@ -2723,7 +2851,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "ed52429df271fc4b"
+          "fingerprint": "65a5597eaf780239"
         }
       },
       "firmware": {
@@ -2755,7 +2883,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "ed52429df271fc4b"
+          "fingerprint": "65a5597eaf780239"
         }
       },
       "firmware": {
@@ -2786,7 +2914,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "24b748d498ffe729"
+          "fingerprint": "a682f3ca1cafb665"
         }
       },
       "firmware": {
@@ -2818,7 +2946,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "24b748d498ffe729"
+          "fingerprint": "a682f3ca1cafb665"
         }
       },
       "firmware": {
@@ -2850,7 +2978,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "0634cb620e599816"
+          "fingerprint": "63ddcd9014ac7218"
         }
       },
       "firmware": {
@@ -2882,7 +3010,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "0f18dc06d19b4573"
+          "fingerprint": "fef40197b4fbca31"
         }
       },
       "firmware": {
@@ -2914,7 +3042,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "0634cb620e599816"
+          "fingerprint": "63ddcd9014ac7218"
         }
       },
       "firmware": {
@@ -2946,7 +3074,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "0f18dc06d19b4573"
+          "fingerprint": "fef40197b4fbca31"
         }
       },
       "firmware": {
@@ -2978,7 +3106,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "9a6689b10531508f"
+          "fingerprint": "4f724a5dfaa79bf5"
         }
       },
       "firmware": {
@@ -3010,7 +3138,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "e2078b7b0537e87b"
+          "fingerprint": "4a155303d988575e"
         }
       },
       "firmware": {
@@ -3041,7 +3169,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "f05dff9bf3b9e39c"
+          "fingerprint": "5b8714a5d06827af"
         }
       },
       "firmware": {
@@ -3072,7 +3200,7 @@
         },
         "preview": {
           "available": true,
-          "fingerprint": "16eb3b1193cd3c8b"
+          "fingerprint": "a426553a825cfdb5"
         }
       },
       "firmware": {

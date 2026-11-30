@@ -1,5 +1,11 @@
 #pragma once
 
+#include "button_grid_card_sublabel.h"
+#include "media_playback_clock.h"
+
+#include "light_cover_modal_lifetime.h"
+#include "media_volume_modal_lifetime.h"
+
 #include "button_grid_slider_geometry.h"
 #include "button_grid_slider_contrast.h"
 #include "clock_bar.h"
@@ -87,7 +93,7 @@ struct SliderCtx {
   bool available = true;
   bool interactive = true;
   bool numeric = false;
-  bool numeric_dragging = false;
+  bool dragging = false;
   bool numeric_metadata_ready = false;
   bool numeric_min_known = false;
   bool numeric_max_known = false;
@@ -98,10 +104,13 @@ struct SliderCtx {
   double numeric_step = 0.0;
   double numeric_state = 0.0;
   std::string numeric_unit;
-  lv_obj_t *icon_lbl = nullptr;
-  lv_obj_t *sensor_container = nullptr;
-  lv_obj_t *sensor_lbl = nullptr;
-  lv_obj_t *unit_lbl = nullptr;
+  lv_obj_t *value_sublabel = nullptr;
+  lv_timer_t *value_hold_timer = nullptr;
+  int preview_position = 0;
+  int reported_percent = -1;
+  bool percent_state_known = false;
+  bool percent_slider_on = false;
+  std::string numeric_state_text;
   // light_temperature fields
   bool light_temp = false;
   int kelvin_min = 2000;
@@ -234,6 +243,7 @@ inline MediaVolumeModalUi &media_volume_modal_ui() {
 
 inline int slider_clamp_pct(int pct);
 inline bool slider_parse_light_brightness_pct(esphome::StringRef val, int &pct);
+inline bool slider_entity_is_light(const std::string &entity_id);
 inline void slider_set_value_safe(lv_obj_t *slider, int pct);
 inline void setup_slider_visual(BtnSlot &s, const ParsedCfg &p, uint32_t on_color,
                                 bool interactive = true);
@@ -294,11 +304,6 @@ struct LightControlVisibleTabs {
     if (count >= 4 || contains(tab)) return;
     tabs[count++] = tab;
   }
-};
-
-struct LightColorPresetClick {
-  uint32_t color = 0;
-  int kelvin_pct = -1;
 };
 
 struct LightColorPreset {
@@ -431,7 +436,7 @@ inline const char *light_control_icon_on(const ParsedCfg &p) {
 }
 
 inline void light_control_apply_card_visual(LightControlCtx *ctx) {
-  if (!ctx || !ctx->btn) return;
+  if (!light_modal_context_current(ctx) || !ctx->btn) return;
   set_card_checked_state(ctx->btn, ctx->on);
   if (ctx->icon_lbl) {
     const char *glyph = ctx->on && ctx->icon_on_glyph ? ctx->icon_on_glyph : ctx->icon_off_glyph;
@@ -449,7 +454,7 @@ inline int light_control_display_pct(LightControlCtx *ctx) {
 
 inline void light_control_set_modal_value(LightControlCtx *ctx, int pct) {
   LightControlModalUi &ui = light_control_modal_ui();
-  if (!ctx || ui.active != ctx) return;
+  if (!light_modal_context_current(ctx) || ui.active != ctx) return;
   if (ctx->dragging_slider) return;
   pct = slider_clamp_pct(pct);
   if (ui.slider) {
@@ -464,7 +469,7 @@ inline void light_control_set_modal_value(LightControlCtx *ctx, int pct) {
 
 inline void light_control_apply_modal_power(LightControlCtx *ctx) {
   LightControlModalUi &ui = light_control_modal_ui();
-  if (!ctx || ui.active != ctx) return;
+  if (!light_modal_context_current(ctx) || ui.active != ctx) return;
   lv_obj_t *on_label = ui.power_on_btn ? lv_obj_get_child(ui.power_on_btn, 0) : nullptr;
   lv_obj_t *off_label = ui.power_off_btn ? lv_obj_get_child(ui.power_off_btn, 0) : nullptr;
   if (ui.power_on_btn) {
@@ -523,7 +528,7 @@ inline int light_control_pct_to_kelvin(LightControlCtx *ctx, int pct) {
 
 inline void light_control_set_temp_modal_value(LightControlCtx *ctx, int kelvin) {
   LightControlModalUi &ui = light_control_modal_ui();
-  if (!ctx || ui.active != ctx) return;
+  if (!light_modal_context_current(ctx) || ui.active != ctx) return;
   if (ctx->dragging_temp_slider) return;
   if (kelvin < ctx->kelvin_min) kelvin = ctx->kelvin_min;
   if (kelvin > ctx->kelvin_max) kelvin = ctx->kelvin_max;
@@ -640,6 +645,7 @@ inline lv_obj_t *light_control_create_tab_button(lv_obj_t *parent, const char *i
     LightControlTab tab = static_cast<LightControlTab>(
       reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     ui.tab = tab;
     light_control_apply_tab_visibility();
     light_control_layout_modal(ui.active);
@@ -787,7 +793,7 @@ inline void light_control_style_slider(lv_obj_t *slider, uint32_t accent_color) 
 
 inline void light_control_toggle_modal_power() {
   LightControlModalUi &ui = light_control_modal_ui();
-  if (!ui.active || !ui.active->available) return;
+  if (!light_modal_action_allowed(ui.active) || !ui.active->available) return;
   bool turn_on = !ui.active->on;
   ui.active->on = turn_on;
   light_control_apply_card_visual(ui.active);
@@ -879,7 +885,7 @@ inline lv_coord_t light_control_modal_control_width(const ControlModalLayout &la
 
 inline void light_control_layout_modal(LightControlCtx *ctx) {
   LightControlModalUi &ui = light_control_modal_ui();
-  if (!ctx || !ui.panel) return;
+  if (!light_modal_context_current(ctx) || !ui.panel) return;
   light_control_ensure_visible_tab(ctx);
   LightControlVisibleTabs visible_tabs = light_control_visible_tabs(ctx);
   ControlModalLayout layout = control_modal_calc_layout(ctx->width_compensation_percent);
@@ -969,13 +975,15 @@ inline void light_control_layout_modal(LightControlCtx *ctx) {
 
 inline void light_control_hide_modal() {
   LightControlModalUi &ui = light_control_modal_ui();
+  LightControlCtx *closing = ui.active;
   lv_obj_t *overlay = ui.overlay;
   ui = LightControlModalUi();
   control_modal_delete_overlay(ControlModalKind::LIGHT_CONTROL, overlay);
+  light_modal_notify_closed(closing);
 }
 
 inline bool light_control_can_open_modal(LightControlCtx *ctx) {
-  return !(!ctx || !ctx->available);
+  return light_modal_context_current(ctx) && ctx->available;
 }
 
 inline void light_control_open_modal(LightControlCtx *ctx) {
@@ -1026,10 +1034,12 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   ui.slider_handle = light_control_create_slider_handle(ui.slider);
   lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_slider = true;
   }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (!ui.active || ui.active->updating_slider) return;
     ui.active->dragging_slider = true;
     lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
@@ -1042,6 +1052,7 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   }, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (!ui.active) return;
     ui.active->dragging_slider = false;
     if (!ui.active->available) return;
@@ -1055,6 +1066,7 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   }, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(ui.slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_slider = false;
   }, LV_EVENT_PRESS_LOST, nullptr);
 
@@ -1066,10 +1078,12 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   ui.temp_slider_handle = light_control_create_slider_handle(ui.temp_slider);
   lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_temp_slider = true;
   }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (!ui.active || ui.active->updating_temp_slider) return;
     ui.active->dragging_temp_slider = true;
     lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
@@ -1086,6 +1100,7 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   }, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (!ui.active) return;
     ui.active->dragging_temp_slider = false;
     if (!ui.active->available) return;
@@ -1102,6 +1117,7 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   }, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(ui.temp_slider, [](lv_event_t *e) {
     LightControlModalUi &ui = light_control_modal_ui();
+    if (!light_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_temp_slider = false;
   }, LV_EVENT_PRESS_LOST, nullptr);
 
@@ -1112,6 +1128,7 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   lv_obj_set_style_pad_all(ui.color_grid, 0, LV_PART_MAIN);
   lv_obj_clear_flag(ui.color_grid, LV_OBJ_FLAG_SCROLLABLE);
   light_control_rebuild_color_grid(ctx);
+  if (ui.active != ctx || !ui.overlay) return;
 
   light_control_layout_modal(ctx);
   light_control_set_modal_value(ctx, light_control_display_pct(ctx));
@@ -1119,11 +1136,12 @@ inline void light_control_open_modal(LightControlCtx *ctx) {
   light_control_apply_modal_power(ctx);
   light_control_apply_tab_visibility();
   lv_obj_move_foreground(ui.overlay);
+  if (!light_modal_widgets_ready(ui.overlay)) light_control_hide_modal();
 }
 
 inline void light_control_rebuild_color_grid(LightControlCtx *ctx) {
   LightControlModalUi &ui = light_control_modal_ui();
-  if (!ctx || ui.active != ctx || !ui.color_grid) return;
+  if (!light_modal_context_current(ctx) || ui.active != ctx || !ui.color_grid) return;
   lv_obj_clean(ui.color_grid);
 
   static constexpr LightColorPreset RGB_PRESETS[16] = {
@@ -1152,13 +1170,11 @@ inline void light_control_rebuild_color_grid(LightControlCtx *ctx) {
     lv_obj_set_style_shadow_width(swatch, 0, LV_PART_MAIN);
     control_modal_apply_pressed_fill(swatch);
     lv_obj_clear_flag(swatch, LV_OBJ_FLAG_SCROLLABLE);
-    LightColorPresetClick *click = new LightColorPresetClick();
-    click->color = presets[i].color;
-    click->kelvin_pct = presets[i].kelvin_pct;
+    const LightColorPreset *click = presets + i;
     lv_obj_add_event_cb(swatch, [](lv_event_t *e) {
-      LightColorPresetClick *click = static_cast<LightColorPresetClick *>(lv_event_get_user_data(e));
+      const LightColorPreset *click = static_cast<const LightColorPreset *>(lv_event_get_user_data(e));
       LightControlModalUi &ui = light_control_modal_ui();
-      if (!click || !ui.active || !ui.active->available) return;
+      if (!click || !light_modal_action_allowed(ui.active) || !ui.active->available) return;
       if (click->kelvin_pct >= 0) {
         int pct = slider_clamp_pct(click->kelvin_pct);
         ui.active->current_kelvin = light_control_pct_to_kelvin(ui.active, pct);
@@ -1167,9 +1183,10 @@ inline void light_control_rebuild_color_grid(LightControlCtx *ctx) {
       } else {
         send_light_rgb_action(ui.active->entity_id, click->color);
       }
-    }, LV_EVENT_CLICKED, click);
+    }, LV_EVENT_CLICKED, const_cast<LightColorPreset *>(click));
   }
   light_control_layout_modal(ctx);
+  if (!light_modal_widgets_ready(ui.overlay)) light_control_hide_modal();
 }
 
 inline void setup_light_control_card(BtnSlot &s, const ParsedCfg &p) {
@@ -1185,8 +1202,9 @@ inline LightControlCtx *create_light_control_context(
     const lv_font_t *number_font,
     const lv_font_t *label_font,
     const lv_font_t *icon_font,
-    int width_compensation_percent) {
-  LightControlCtx *ctx = new LightControlCtx();
+    int width_compensation_percent,
+    LightControlCtx *storage = nullptr) {
+  LightControlCtx *ctx = storage ? storage : new LightControlCtx();
   ctx->entity_id = p.entity;
   ctx->label = p.label;
   ctx->options = p.options;
@@ -1200,7 +1218,7 @@ inline LightControlCtx *create_light_control_context(
   ctx->number_font = number_font;
   ctx->icon_font = icon_font;
   ctx->width_compensation_percent = width_compensation_percent;
-  lv_obj_set_user_data(s.btn, ctx);
+  if (s.btn) lv_obj_set_user_data(s.btn, ctx);
   return ctx;
 }
 
@@ -1210,6 +1228,7 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
     ctx->entity_id,
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef state) {
+        if (!light_modal_context_current(ctx)) return;
         ctx->available = !ha_state_unavailable_ref(state);
         ctx->on = is_entity_on_ref(state);
         light_control_apply_card_visual(ctx);
@@ -1221,6 +1240,7 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
     ctx->entity_id, std::string("brightness"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef value) {
+        if (!light_modal_context_current(ctx)) return;
         int pct = 0;
         if (!slider_parse_light_brightness_pct(value, pct)) return;
         ctx->current_pct = pct;
@@ -1231,6 +1251,7 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
     ctx->entity_id, std::string("color_temp_kelvin"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef value) {
+        if (!light_modal_context_current(ctx)) return;
         std::string s = string_ref_limited(value, 16);
         if (s.empty()) return;
         int kelvin = atoi(s.c_str());
@@ -1251,6 +1272,7 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
     ctx->entity_id, std::string("supported_color_modes"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef value) {
+        if (!light_modal_context_current(ctx)) return;
         std::string modes = string_ref_limited(value, HA_STATE_TEXT_MAX_LEN);
         for (char &c : modes) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
         if (modes.empty() || modes == "unknown" || modes == "unavailable") return;
@@ -1274,6 +1296,7 @@ inline void subscribe_light_control_state(LightControlCtx *ctx) {
     ctx->entity_id, std::string("friendly_name"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef value) {
+        if (!light_modal_context_current(ctx)) return;
         ctx->friendly_name = string_ref_limited(value, HA_STATE_TEXT_MAX_LEN);
         light_control_apply_card_visual(ctx);
       })
@@ -1419,6 +1442,10 @@ inline void slider_refresh_geometry(lv_obj_t *slider) {
   if (!c || !btn) return;
 
   slider_fit_to_button(slider, btn, c->horizontal);
+  if (c->value_sublabel) {
+    lv_obj_set_width(c->value_sublabel, std::max<lv_coord_t>(1,
+      lv_obj_get_width(btn) - c->label_pad_left - c->content_pad_right));
+  }
   int val = lv_slider_get_value(slider);
   int pct = slider_position_percent(c, val);
   int fill_val = c->inverted ? 100 - pct : pct;
@@ -1440,8 +1467,15 @@ inline void slider_geometry_refresh_event_cb(lv_event_t *e) {
   slider_refresh_geometry(slider);
 }
 
+inline void slider_clear_value_hold(SliderCtx *ctx) {
+  if (!ctx || !ctx->value_hold_timer) return;
+  lv_timer_del(ctx->value_hold_timer);
+  ctx->value_hold_timer = nullptr;
+}
+
 inline void slider_detach_runtime(SliderCtx *ctx,
                                   lv_obj_t *deleting_slider = nullptr) {
+  slider_clear_value_hold(ctx);
   espcontrol::media_slider_lifecycle::detach<
     SliderCtx, lv_timer_t, lv_obj_t>(
       ctx, deleting_slider,
@@ -1507,6 +1541,7 @@ inline bool slider_apply_vertical_pointer_value(lv_obj_t *slider) {
 
 // Create an invisible LVGL slider with a colored fill overlay inside a button
 inline lv_obj_t *setup_slider_widget(lv_obj_t *btn, uint32_t on_color, bool horizontal) {
+  (void) horizontal;  // Orientation is applied by slider_fit_to_button.
   if (!btn) return nullptr;
   lv_obj_set_style_pad_all(btn, 0,
     static_cast<lv_style_selector_t>(LV_PART_MAIN));
@@ -1789,7 +1824,7 @@ inline std::string cover_control_title(CoverControlCtx *ctx) {
 
 inline void cover_control_update_card_slider(CoverControlCtx *ctx,
                                              const std::string &state_text = "") {
-  if (!ctx || !ctx->card_slider) return;
+  if (!cover_modal_context_current(ctx) || !ctx->card_slider) return;
   SliderCtx *sctx = (SliderCtx *)lv_obj_get_user_data(ctx->card_slider);
   if (!sctx) return;
   int position = 100;
@@ -1804,7 +1839,7 @@ inline void cover_control_update_card_slider(CoverControlCtx *ctx,
 
 inline void cover_control_apply_card_visual(CoverControlCtx *ctx,
                                             const std::string &state_text = "") {
-  if (!ctx || !ctx->btn) return;
+  if (!cover_modal_context_current(ctx) || !ctx->btn) return;
   cover_control_update_card_slider(ctx, state_text);
   // All Controls covers show position through the proportional closed-amount
   // fill bar (docs/card-types/covers.md), not a full-tile highlight. Keep the
@@ -1938,6 +1973,7 @@ inline lv_obj_t *cover_control_create_tab_button(lv_obj_t *parent, const char *i
     CoverControlTab tab = static_cast<CoverControlTab>(
       reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     ui.tab = tab;
     cover_control_apply_tab_visibility();
     cover_control_layout_modal(ui.active);
@@ -2021,8 +2057,10 @@ inline lv_obj_t *cover_control_create_preset_button(lv_obj_t *parent, int pct,
   lv_obj_add_event_cb(btn, [](lv_event_t *e) {
     int pct = static_cast<int>(reinterpret_cast<uintptr_t>(lv_event_get_user_data(e)));
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (!ui.active || !ui.active->available || !cover_control_supports_position(ui.active)) return;
-    const bool previous_position_known = ui.active->current_position_known;
+    CoverControlCtx *ctx = ui.active;
+    const bool previous_position_known = ctx->current_position_known;
     const int previous_position = ui.active->current_position;
     ui.active->current_position_known = true;
     ui.active->current_position = slider_clamp_pct(pct);
@@ -2032,7 +2070,8 @@ inline lv_obj_t *cover_control_create_preset_button(lv_obj_t *parent, int pct,
     ui.pending_preset = ui.active->current_position;
     cover_control_set_position_value(ui.active, ui.active->current_position);
     cover_control_apply_card_visual(ui.active);
-    if (!send_slider_action(ui.active->entity_id, ui.active->current_position, false)) {
+    if (!send_slider_action(ctx->entity_id, ctx->current_position, false) &&
+        ui.active == ctx && cover_modal_action_allowed(ctx)) {
       ui.pending_preset = -1;
       ui.active->current_position_known = previous_position_known;
       ui.active->current_position = previous_position;
@@ -2218,7 +2257,7 @@ inline void cover_control_update_position_fill(int position_pct) {
 
 inline void cover_control_layout_modal(CoverControlCtx *ctx) {
   CoverControlModalUi &ui = cover_control_modal_ui();
-  if (!ctx || !ui.panel) return;
+  if (!cover_modal_context_current(ctx) || !ui.panel) return;
   cover_control_ensure_visible_tab(ctx);
   CoverControlVisibleTabs visible_tabs = cover_control_visible_tabs(ctx);
   cover_control_apply_tab_visibility();
@@ -2345,9 +2384,11 @@ inline void cover_control_layout_modal(CoverControlCtx *ctx) {
 
 inline void cover_control_hide_modal() {
   CoverControlModalUi &ui = cover_control_modal_ui();
+  CoverControlCtx *closing = ui.active;
   lv_obj_t *overlay = ui.overlay;
   ui = CoverControlModalUi();
   control_modal_delete_overlay(ControlModalKind::COVER_CONTROL, overlay);
+  cover_modal_notify_closed(closing);
 }
 
 inline void delete_cover_control_context(CoverControlCtx *ctx) {
@@ -2374,7 +2415,7 @@ inline void cover_control_set_slider_value(lv_obj_t *slider, bool &updating,
 // presets. ui.selected_preset carries the choice across updates.
 inline void cover_control_refresh_preset_selection(CoverControlCtx *ctx) {
   CoverControlModalUi &ui = cover_control_modal_ui();
-  if (!ctx || ui.active != ctx || !ui.presets_box) return;
+  if (!cover_modal_context_current(ctx) || ui.active != ctx || !ui.presets_box) return;
   if (!ctx->moving && ui.pending_preset < 0) {
     int selected = -1;
     if (ctx->current_position_known) {
@@ -2409,7 +2450,7 @@ inline void cover_control_refresh_preset_selection(CoverControlCtx *ctx) {
 
 inline void cover_control_set_position_value(CoverControlCtx *ctx, int pct) {
   CoverControlModalUi &ui = cover_control_modal_ui();
-  if (!ctx || ui.active != ctx) return;
+  if (!cover_modal_context_current(ctx) || ui.active != ctx) return;
   if (ctx->dragging_position) return;
   cover_control_set_slider_value(
     ui.position_slider, ctx->updating_position, ctx->dragging_position, pct);
@@ -2419,7 +2460,7 @@ inline void cover_control_set_position_value(CoverControlCtx *ctx, int pct) {
 
 inline void cover_control_set_tilt_value(CoverControlCtx *ctx, int pct) {
   CoverControlModalUi &ui = cover_control_modal_ui();
-  if (!ctx || ui.active != ctx) return;
+  if (!cover_modal_context_current(ctx) || ui.active != ctx) return;
   cover_control_set_slider_value(ui.tilt_slider, ctx->updating_tilt, ctx->dragging_tilt, pct);
   cover_control_update_slider_fill_color(ui.tilt_slider, ctx, pct);
   if (!ctx->dragging_tilt) cover_control_update_slider_handle(ui.tilt_slider, ui.tilt_handle, pct);
@@ -2494,7 +2535,7 @@ inline lv_obj_t *cover_control_create_position_fill(lv_obj_t *slider, uint32_t a
 }
 
 inline bool cover_control_can_open_modal(CoverControlCtx *ctx) {
-  return !(!ctx || !ctx->available);
+  return cover_modal_context_current(ctx) && ctx->available;
 }
 
 inline void cover_control_open_modal(CoverControlCtx *ctx) {
@@ -2543,7 +2584,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
     lv_obj_add_event_cb(ui.up_btn, [](lv_event_t *e) {
       (void) e;
       CoverControlModalUi &ui = cover_control_modal_ui();
-      if (ui.active && ui.active->available &&
+      if (cover_modal_action_allowed(ui.active) && ui.active->available &&
           cover_control_command_available(ui.active, "open")) {
         send_cover_command_action(
           ui.active->entity_id, "open",
@@ -2555,7 +2596,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
     lv_obj_add_event_cb(ui.stop_btn, [](lv_event_t *e) {
       (void) e;
       CoverControlModalUi &ui = cover_control_modal_ui();
-      if (ui.active && ui.active->available &&
+      if (cover_modal_action_allowed(ui.active) && ui.active->available &&
           cover_control_command_available(ui.active, "stop")) {
         send_cover_command_action(
           ui.active->entity_id, "stop",
@@ -2567,7 +2608,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
     lv_obj_add_event_cb(ui.down_btn, [](lv_event_t *e) {
       (void) e;
       CoverControlModalUi &ui = cover_control_modal_ui();
-      if (ui.active && ui.active->available &&
+      if (cover_modal_action_allowed(ui.active) && ui.active->available &&
           cover_control_command_available(ui.active, "close")) {
         send_cover_command_action(
           ui.active->entity_id, "close",
@@ -2596,10 +2637,12 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
   lv_slider_set_value(ui.position_slider, slider_clamp_pct(ctx->current_position), LV_ANIM_OFF);
   lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_position = true;
   }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (!ui.active || ui.active->updating_position) return;
     ui.active->dragging_position = true;
     lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
@@ -2610,6 +2653,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
   }, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (!ui.active) return;
     ui.active->dragging_position = false;
     if (!ui.active->available || !cover_control_supports_position(ui.active)) return;
@@ -2621,6 +2665,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
   }, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(ui.position_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_position = false;
   }, LV_EVENT_PRESS_LOST, nullptr);
 
@@ -2630,10 +2675,12 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
   lv_slider_set_value(ui.tilt_slider, slider_clamp_pct(ctx->current_tilt), LV_ANIM_OFF);
   lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_tilt = true;
   }, LV_EVENT_PRESSED, nullptr);
   lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (!ui.active || ui.active->updating_tilt) return;
     ui.active->dragging_tilt = true;
     lv_obj_t *slider = static_cast<lv_obj_t *>(lv_event_get_target(e));
@@ -2643,6 +2690,7 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
   }, LV_EVENT_VALUE_CHANGED, nullptr);
   lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (!ui.active) return;
     ui.active->dragging_tilt = false;
     if (!ui.active->available) return;
@@ -2653,11 +2701,13 @@ inline void cover_control_open_modal(CoverControlCtx *ctx) {
   }, LV_EVENT_RELEASED, nullptr);
   lv_obj_add_event_cb(ui.tilt_slider, [](lv_event_t *e) {
     CoverControlModalUi &ui = cover_control_modal_ui();
+    if (!cover_modal_action_allowed(ui.active)) return;
     if (ui.active) ui.active->dragging_tilt = false;
   }, LV_EVENT_PRESS_LOST, nullptr);
 
   cover_control_layout_modal(ctx);
   lv_obj_move_foreground(ui.overlay);
+  if (!cover_modal_widgets_ready(ui.overlay)) cover_control_hide_modal();
 }
 
 inline void setup_cover_modal_card(BtnSlot &s, const ParsedCfg &p) {
@@ -2678,15 +2728,16 @@ inline CoverControlCtx *create_cover_control_context(
     const lv_font_t *option_menu_font,
     const lv_font_t *card_icon_font,
     const lv_font_t *icon_font,
-    int width_compensation_percent) {
-  CoverControlCtx *ctx = new CoverControlCtx();
+    int width_compensation_percent,
+    CoverControlCtx *storage = nullptr) {
+  CoverControlCtx *ctx = storage ? storage : new CoverControlCtx();
   ctx->entity_id = p.entity;
   ctx->label = p.label;
   ctx->options = p.options;
   ctx->accent_color = accent_color;
   ctx->secondary_color = secondary_color;
   ctx->btn = s.btn;
-  ctx->card_slider = (lv_obj_t *)lv_obj_get_user_data(s.sensor_container);
+  ctx->card_slider = s.sensor_container ? (lv_obj_t *)lv_obj_get_user_data(s.sensor_container) : nullptr;
   if (ctx->card_slider) {
     SliderCtx *sctx = (SliderCtx *)lv_obj_get_user_data(ctx->card_slider);
     if (sctx) {
@@ -2706,7 +2757,7 @@ inline CoverControlCtx *create_cover_control_context(
   ctx->card_icon_font = card_icon_font;
   ctx->icon_font = icon_font;
   ctx->width_compensation_percent = width_compensation_percent;
-  lv_obj_set_user_data(s.btn, ctx);
+  if (s.btn) lv_obj_set_user_data(s.btn, ctx);
   return ctx;
 }
 
@@ -2716,6 +2767,7 @@ inline void subscribe_cover_control_state(CoverControlCtx *ctx) {
     ctx->entity_id,
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef state) {
+        if (!cover_modal_context_current(ctx)) return;
         std::string state_text = string_ref_limited(state, HA_SHORT_STATE_MAX_LEN);
         ctx->available = !ha_state_unavailable_ref(state);
         // Home Assistant reports opening/closing while the cover travels and a
@@ -2730,6 +2782,7 @@ inline void subscribe_cover_control_state(CoverControlCtx *ctx) {
     ctx->entity_id, std::string("current_position"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef val) {
+        if (!cover_modal_context_current(ctx)) return;
         int pct = 0;
         if (!slider_parse_pct(val, pct)) return;
         CoverControlModalUi &ui = cover_control_modal_ui();
@@ -2744,6 +2797,7 @@ inline void subscribe_cover_control_state(CoverControlCtx *ctx) {
     ctx->entity_id, std::string("current_tilt_position"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef val) {
+        if (!cover_modal_context_current(ctx)) return;
         int pct = 0;
         if (!slider_parse_pct(val, pct)) return;
         ctx->current_tilt = pct;
@@ -2754,6 +2808,7 @@ inline void subscribe_cover_control_state(CoverControlCtx *ctx) {
     ctx->entity_id, std::string("supported_features"),
     std::function<void(esphome::StringRef)>(
       [ctx](esphome::StringRef val) {
+        if (!cover_modal_context_current(ctx)) return;
         int features = 0;
         if (!cover_parse_supported_features(val, features)) {
           cover_control_apply_supported_features(ctx, false);
@@ -2767,6 +2822,7 @@ inline void subscribe_cover_control_state(CoverControlCtx *ctx) {
       ctx->entity_id, std::string("friendly_name"),
       std::function<void(esphome::StringRef)>(
         [ctx](esphome::StringRef value) {
+          if (!cover_modal_context_current(ctx)) return;
           ctx->friendly_name = string_ref_limited(value, HA_FRIENDLY_NAME_MAX_LEN);
           cover_control_apply_card_visual(ctx);
         })
@@ -2785,30 +2841,52 @@ inline void setup_cover_command_card(BtnSlot &s, const ParsedCfg &p) {
   apply_push_button_transition(s.btn);
 }
 
-inline void slider_numeric_restore_visual(SliderCtx *ctx) {
-  if (!ctx || !ctx->numeric) return;
-  if (ctx->sensor_container) lv_obj_add_flag(ctx->sensor_container, LV_OBJ_FLAG_HIDDEN);
-  if (ctx->sensor_lbl) lv_label_set_display_text(ctx->sensor_lbl, "");
-  if (ctx->unit_lbl) lv_label_set_display_text(ctx->unit_lbl, "");
-  if (ctx->icon_lbl) lv_obj_clear_flag(ctx->icon_lbl, LV_OBJ_FLAG_HIDDEN);
+inline void slider_refresh_value_sublabel(SliderCtx *ctx) {
+  // Subscriptions keep updating the reported value during the hold.
+  if (!ctx || !ctx->value_sublabel || ctx->value_hold_timer) return;
+  std::string value = "--";
+  if (ctx->numeric) {
+    if (ctx->dragging) {
+      const auto metadata = slider_numeric_metadata(ctx);
+      value = espcontrol::number_slider::format_value(
+        espcontrol::number_slider::value_for_position(metadata, ctx->preview_position),
+        metadata);
+    } else if (ctx->numeric_state_known) {
+      value = ctx->numeric_state_text;
+    }
+    if ((ctx->dragging || ctx->numeric_state_known) && !ctx->numeric_unit.empty()) {
+      value += " " + ctx->numeric_unit;
+    }
+  } else if (ctx->dragging) {
+    value = std::to_string(ctx->preview_position) + "%";
+  } else if (ctx->available) {
+    const int percent = ctx->percent_slider_on ? ctx->reported_percent : 0;
+    if (percent >= 0) value = std::to_string(percent) + "%";
+  }
+  lv_label_set_display_text(ctx->value_sublabel, value.c_str());
 }
 
-inline void slider_numeric_show_value(lv_obj_t *slider, SliderCtx *ctx) {
-  if (!slider || !ctx || !ctx->numeric || !ctx->numeric_metadata_ready) return;
-  const auto metadata = slider_numeric_metadata(ctx);
-  const double value = espcontrol::number_slider::value_for_position(
-    metadata, lv_slider_get_value(slider));
-  const std::string formatted = espcontrol::number_slider::format_value(
-    value, metadata);
-  if (ctx->icon_lbl) lv_obj_add_flag(ctx->icon_lbl, LV_OBJ_FLAG_HIDDEN);
-  if (ctx->sensor_lbl) lv_label_set_display_text(ctx->sensor_lbl, formatted.c_str());
-  if (ctx->unit_lbl) lv_label_set_display_text(ctx->unit_lbl, ctx->numeric_unit.c_str());
-  if (ctx->sensor_container) lv_obj_clear_flag(ctx->sensor_container, LV_OBJ_FLAG_HIDDEN);
+constexpr uint32_t SLIDER_VALUE_HOLD_MS = 2000;
+
+inline void slider_hold_released_value(SliderCtx *ctx, int position) {
+  slider_clear_value_hold(ctx);
+  ctx->preview_position = position;
+  ctx->dragging = true;
+  slider_refresh_value_sublabel(ctx);
+  ctx->dragging = false;
+  if (!ctx->value_sublabel) return;
+  ctx->value_hold_timer = lv_timer_create([](lv_timer_t *timer) {
+    auto *ctx = static_cast<SliderCtx *>(lv_timer_get_user_data(timer));
+    ctx->value_hold_timer = nullptr;
+    slider_refresh_value_sublabel(ctx);
+  }, SLIDER_VALUE_HOLD_MS, ctx);
+  if (ctx->value_hold_timer) lv_timer_set_repeat_count(ctx->value_hold_timer, 1);
+  else slider_refresh_value_sublabel(ctx);
 }
 
 inline void slider_numeric_apply_state(lv_obj_t *slider, SliderCtx *ctx) {
   if (!slider || !ctx || !ctx->numeric || !ctx->numeric_metadata_ready ||
-      !ctx->numeric_state_known || ctx->numeric_dragging) return;
+      !ctx->numeric_state_known || ctx->dragging) return;
   const auto metadata = slider_numeric_metadata(ctx);
   const int position = espcontrol::number_slider::position_for_value(
     metadata, ctx->numeric_state);
@@ -2825,11 +2903,11 @@ inline void slider_numeric_update_interaction(lv_obj_t *slider, SliderCtx *ctx) 
     lv_obj_clear_flag(slider, LV_OBJ_FLAG_CLICKABLE);
 }
 
-inline void slider_numeric_cancel_drag(lv_obj_t *slider, SliderCtx *ctx) {
-  if (!ctx || !ctx->numeric) return;
-  ctx->numeric_dragging = false;
-  slider_numeric_restore_visual(ctx);
-  slider_numeric_apply_state(slider, ctx);
+inline void slider_cancel_drag(lv_obj_t *slider, SliderCtx *ctx) {
+  if (!ctx || !ctx->dragging) return;
+  ctx->dragging = false;
+  slider_refresh_value_sublabel(ctx);
+  if (ctx->numeric) slider_numeric_apply_state(slider, ctx);
 }
 
 inline void slider_numeric_refresh_metadata(lv_obj_t *slider, SliderCtx *ctx) {
@@ -2838,7 +2916,7 @@ inline void slider_numeric_refresh_metadata(lv_obj_t *slider, SliderCtx *ctx) {
   const bool complete = ctx->numeric_min_known && ctx->numeric_max_known &&
                         ctx->numeric_step_known;
   const bool ready = complete && espcontrol::number_slider::metadata_valid(metadata);
-  const bool was_dragging = ctx->numeric_dragging;
+  const bool was_dragging = ctx->dragging;
   ctx->numeric_metadata_ready = ready;
   if (ready) {
     lv_slider_set_range(
@@ -2849,8 +2927,8 @@ inline void slider_numeric_refresh_metadata(lv_obj_t *slider, SliderCtx *ctx) {
              ctx->numeric_step);
   }
   if (was_dragging) {
-    ctx->numeric_dragging = false;
-    slider_numeric_restore_visual(ctx);
+    ctx->dragging = false;
+    slider_refresh_value_sublabel(ctx);
   }
   if (ready) slider_numeric_apply_state(slider, ctx);
   slider_numeric_update_interaction(slider, ctx);
@@ -2910,10 +2988,15 @@ inline void setup_slider_visual(BtnSlot &s, const ParsedCfg &p, uint32_t on_colo
   ctx->interactive = interactive;
   ctx->numeric = espcontrol::number_slider::is_numeric_entity(p.entity);
   ctx->available = !ctx->numeric;
-  ctx->icon_lbl = s.icon_lbl;
-  ctx->sensor_container = s.sensor_container;
-  ctx->sensor_lbl = s.sensor_lbl;
-  ctx->unit_lbl = s.unit_lbl;
+  if (p.type == "slider" &&
+      (ctx->numeric || is_fan_entity(p.entity) || slider_entity_is_light(p.entity))) {
+    ctx->content_pad_right = padding.right;
+    ctx->value_sublabel = lv_label_create(s.btn);
+    lv_label_set_long_mode(ctx->value_sublabel, LV_LABEL_LONG_DOT);
+    lv_label_set_display_text(ctx->value_sublabel, "--");
+    apply_text_width_compensation(ctx->value_sublabel);
+    slider_bind_text_contrast(ctx->value_sublabel, fill);
+  }
   lv_obj_set_user_data(slider, (void *)ctx);
   slider_bind_geometry_refresh(s.btn, slider);
   if (!interactive || ctx->numeric) lv_obj_clear_flag(slider, LV_OBJ_FLAG_CLICKABLE);
@@ -2927,26 +3010,31 @@ inline void setup_slider_visual(BtnSlot &s, const ParsedCfg &p, uint32_t on_colo
     int pct = slider_position_percent(c, val);
     int fill_val = c->inverted ? 100 - pct : pct;
     slider_update_ctx_fill(c, lv_obj_get_parent(sl), fill_val);
-    if (c->numeric && c->numeric_dragging) slider_numeric_show_value(sl, c);
+    if (c->dragging) {
+      c->preview_position = val;
+      slider_refresh_value_sublabel(c);
+    }
   }, LV_EVENT_VALUE_CHANGED, nullptr);
 
   if (interactive) {
     lv_obj_add_event_cb(slider, [](lv_event_t *e) {
       lv_obj_t *sl = static_cast<lv_obj_t *>(lv_event_get_target(e));
       SliderCtx *c = sl ? (SliderCtx *)lv_obj_get_user_data(sl) : nullptr;
-      if (c && c->numeric) {
-        if (!c->available || !c->numeric_metadata_ready) return;
-        c->numeric_dragging = true;
+      if (!c || !c->available || (c->numeric && !c->numeric_metadata_ready)) return;
+      if (c->value_sublabel || c->numeric) {
+        slider_clear_value_hold(c);
+        c->dragging = true;
       }
       slider_apply_vertical_pointer_value(sl);
-      if (c && c->numeric) slider_numeric_show_value(sl, c);
+      if (c->dragging) {
+        c->preview_position = lv_slider_get_value(sl);
+        slider_refresh_value_sublabel(c);
+      }
     }, LV_EVENT_PRESSED, nullptr);
 
     lv_obj_add_event_cb(slider, [](lv_event_t *e) {
       lv_obj_t *sl = static_cast<lv_obj_t *>(lv_event_get_target(e));
       slider_apply_vertical_pointer_value(sl);
-      SliderCtx *c = sl ? (SliderCtx *)lv_obj_get_user_data(sl) : nullptr;
-      if (c && c->numeric && c->numeric_dragging) slider_numeric_show_value(sl, c);
     }, LV_EVENT_PRESSING, nullptr);
 
     lv_obj_add_event_cb(slider, [](lv_event_t *e) {
@@ -2955,22 +3043,22 @@ inline void setup_slider_visual(BtnSlot &s, const ParsedCfg &p, uint32_t on_colo
       SliderCtx *c = (SliderCtx *)lv_obj_get_user_data(sl);
       if (c && !c->entity_id.empty()) {
         if (!c->available) {
-          slider_numeric_cancel_drag(sl, c);
+          slider_cancel_drag(sl, c);
           return;
         }
         slider_apply_vertical_pointer_value(sl);
         int val = lv_slider_get_value(sl);
         if (c->numeric) {
           if (!c->numeric_metadata_ready) {
-            slider_numeric_cancel_drag(sl, c);
+            slider_cancel_drag(sl, c);
             return;
           }
           const auto metadata = slider_numeric_metadata(c);
           const double value = espcontrol::number_slider::value_for_position(metadata, val);
-          c->numeric_dragging = false;
-          slider_numeric_restore_visual(c);
+          slider_hold_released_value(c, val);
           send_numeric_slider_action(c->entity_id, value, metadata);
         } else {
+          slider_hold_released_value(c, val);
           send_slider_action(c->entity_id, val, c->cover_tilt);
         }
       }
@@ -2979,7 +3067,7 @@ inline void setup_slider_visual(BtnSlot &s, const ParsedCfg &p, uint32_t on_colo
     lv_obj_add_event_cb(slider, [](lv_event_t *e) {
       lv_obj_t *sl = static_cast<lv_obj_t *>(lv_event_get_target(e));
       SliderCtx *c = sl ? (SliderCtx *)lv_obj_get_user_data(sl) : nullptr;
-      slider_numeric_cancel_drag(sl, c);
+      slider_cancel_drag(sl, c);
     }, LV_EVENT_PRESS_LOST, nullptr);
   }
 }
@@ -3022,6 +3110,7 @@ inline void slider_numeric_apply_metadata_value(lv_obj_t *slider, SliderCtx *ctx
   double *target = field == 0 ? &ctx->numeric_min
                               : (field == 1 ? &ctx->numeric_max
                                             : &ctx->numeric_step);
+  if (*known == valid && (!valid || *target == parsed)) return;
   *known = valid;
   if (valid) *target = parsed;
   slider_numeric_refresh_metadata(slider, ctx);
@@ -3085,12 +3174,12 @@ inline void subscribe_slider_state(lv_obj_t *btn_ptr, lv_obj_t *icon_lbl,
     ha_subscribe_attribute(
       entity_id, std::string("unit_of_measurement"),
       std::function<void(esphome::StringRef)>(
-        [slider, sctx](esphome::StringRef value) {
+        [sctx](esphome::StringRef value) {
           if (!sctx) return;
           sctx->numeric_unit = slider_attribute_missing_ref(value)
             ? ""
             : string_ref_limited(value, HA_SHORT_STATE_MAX_LEN);
-          if (sctx->numeric_dragging) slider_numeric_show_value(slider, sctx);
+          slider_refresh_value_sublabel(sctx);
         })
     );
   } else if (is_cover) {
@@ -3110,11 +3199,16 @@ inline void subscribe_slider_state(lv_obj_t *btn_ptr, lv_obj_t *icon_lbl,
     ha_subscribe_attribute(
       entity_id, std::string("percentage"),
       std::function<void(esphome::StringRef)>(
-        [slider, btn_ptr, fill, horiz, inv, rad](esphome::StringRef val) {
+        [slider, btn_ptr, fill, horiz, inv, rad, sctx](esphome::StringRef val) {
           int pct = 0;
-          if (slider_parse_pct(val, pct)) {
+          const bool valid = slider_parse_pct(val, pct);
+          if (valid) {
             slider_set_value_safe(slider, pct);
             slider_update_fill(fill, btn_ptr, inv ? 100 - pct : pct, horiz, inv, rad);
+          }
+          if (sctx && sctx->value_sublabel) {
+            sctx->reported_percent = valid ? pct : -1;
+            if (sctx->percent_state_known) slider_refresh_value_sublabel(sctx);
           }
         })
     );
@@ -3129,13 +3223,18 @@ inline void subscribe_slider_state(lv_obj_t *btn_ptr, lv_obj_t *icon_lbl,
               sctx->entity_id.c_str(), string_ref_limited(val, HA_SHORT_STATE_MAX_LEN).c_str());
           }
           int pct = 0;
-          if (slider_parse_light_brightness_pct(val, pct)) {
+          const bool valid = slider_parse_light_brightness_pct(val, pct);
+          if (valid) {
             slider_set_value_safe(slider, pct);
             slider_update_fill(fill, btn_ptr, inv ? 100 - pct : pct, horiz, inv, rad);
           } else if (!slider_attribute_missing_ref(val)) {
             ESP_LOGW("slider", "Ignoring invalid brightness for %s: %s",
               sctx ? sctx->entity_id.c_str() : "",
               string_ref_limited(val, HA_SHORT_STATE_MAX_LEN).c_str());
+          }
+          if (sctx && sctx->value_sublabel) {
+            sctx->reported_percent = valid ? pct : -1;
+            if (sctx->percent_state_known) slider_refresh_value_sublabel(sctx);
           }
         })
     );
@@ -3161,16 +3260,28 @@ inline void subscribe_slider_state(lv_obj_t *btn_ptr, lv_obj_t *icon_lbl,
           if (sctx) {
             sctx->available = valid;
             sctx->numeric_state_known = valid;
-            if (valid) sctx->numeric_state = numeric_value;
-            if (!valid && sctx->numeric_dragging)
-              slider_numeric_cancel_drag(slider, sctx);
+            if (valid) {
+              sctx->numeric_state = numeric_value;
+              sctx->numeric_state_text = string_ref_limited(state, HA_SHORT_STATE_MAX_LEN);
+            }
+            if (!valid) slider_cancel_drag(slider, sctx);
             slider_numeric_update_interaction(slider, sctx);
             if (valid) slider_numeric_apply_state(slider, sctx);
+            slider_refresh_value_sublabel(sctx);
           }
           return;
         }
         if (sctx) sctx->available = !unavailable;
         bool on = is_entity_on_ref(state);
+        if (sctx && sctx->value_sublabel) {
+          sctx->percent_state_known = true;
+          sctx->percent_slider_on = on;
+          if (unavailable) {
+            sctx->reported_percent = -1;
+            slider_cancel_drag(slider, sctx);
+          }
+          slider_refresh_value_sublabel(sctx);
+        }
         if (!on) {
           slider_set_value_safe(slider, 0);
           slider_update_fill(fill, btn_ptr, inv ? 100 : 0, horiz, inv, rad);
@@ -3438,14 +3549,7 @@ inline bool media_now_playing_play_pause_enabled(const ParsedCfg &p) {
 }
 
 inline void media_format_time(float seconds, char *buf, size_t size) {
-  if (!buf || size == 0) return;
-  if (seconds < 0.0f || !std::isfinite(seconds)) seconds = 0.0f;
-  int total = (int)(seconds + 0.5f);
-  int h = total / 3600;
-  int m = (total / 60) % 60;
-  int s = total % 60;
-  if (h > 0) snprintf(buf, size, "%d:%02d:%02d", h, m, s);
-  else snprintf(buf, size, "%d:%02d", m, s);
+  espcontrol::media::format_playback_time(seconds, buf, size);
 }
 
 inline void media_format_percent(int percent, char *buf, size_t size) {
@@ -3532,14 +3636,15 @@ inline void media_volume_set_card_value(MediaVolumeCtx *ctx, int pct) {
 
 inline void media_volume_apply_percent(MediaVolumeCtx *ctx, int pct,
                                        bool from_user, bool send_action) {
-  if (!ctx || !ctx->available) return;
+  if (!media_volume_action_allowed(ctx) || !ctx->available) return;
   const int current_pct = media_clamp_percent(ctx->current_pct);
   const auto mode = media_volume_effective_control_mode(ctx);
   const auto command = espcontrol::media::volume_command(
     mode, current_pct, pct, media_volume_max_pct(ctx), ctx->volume_known);
   if (!ctx->apply_percent &&
       mode != espcontrol::media::VolumeControlMode::ABSOLUTE) {
-    if (send_action) send_media_volume_command(ctx->entity_id, command);
+    if (send_action && media_volume_action_allowed(ctx) && ctx->available &&
+        media_volume_effective_control_mode(ctx) == mode) send_media_volume_command(ctx->entity_id, command);
     media_volume_refresh_controls(ctx);
     return;
   }
@@ -3551,7 +3656,10 @@ inline void media_volume_apply_percent(MediaVolumeCtx *ctx, int pct,
   }
   media_volume_set_card_value(ctx, pct);
   media_volume_set_modal_value(ctx, pct);
-  if (send_action) {
+  bool sent = false;
+  if (send_action && media_volume_action_allowed(ctx) && ctx->available &&
+      media_volume_effective_control_mode(ctx) == mode) {
+    sent = command.kind == espcontrol::media::VolumeCommandKind::SET_ABSOLUTE;
     if (ctx->apply_percent) {
       ctx->apply_percent(pct);
     } else {
@@ -3559,12 +3667,17 @@ inline void media_volume_apply_percent(MediaVolumeCtx *ctx, int pct,
     }
   }
   media_volume_refresh_controls(ctx);
+  if (sent)
+    media_volume_notify_value_sent(ctx, static_cast<float>(pct));
 }
 
 inline void media_volume_hide_modal() {
   MediaVolumeModalUi &ui = media_volume_modal_ui();
-  control_modal_delete_overlay(ControlModalKind::MEDIA_VOLUME, ui.overlay);
+  auto *closing=ui.active;
+  auto *overlay=ui.overlay;
   ui = MediaVolumeModalUi();
+  control_modal_delete_overlay(ControlModalKind::MEDIA_VOLUME, overlay);
+  media_volume_notify_closed(closing);
 }
 
 inline lv_coord_t media_volume_scaled_px(lv_coord_t px, lv_coord_t short_side) {
@@ -3665,7 +3778,7 @@ inline void media_volume_set_modal_value(MediaVolumeCtx *ctx, int pct) {
 }
 
 inline bool media_volume_can_open_modal(MediaVolumeCtx *ctx) {
-  return !(!ctx || !ctx->available);
+  return media_volume_context_current(ctx) && ctx->available;
 }
 
 inline void media_volume_open_modal(MediaVolumeCtx *ctx) {
@@ -3704,7 +3817,11 @@ inline void media_volume_open_modal(MediaVolumeCtx *ctx) {
     if (!espcontrol::media::volume_arc_interactive(
           media_volume_effective_control_mode(ui.active))) return;
     lv_obj_t *arc = static_cast<lv_obj_t *>(lv_event_get_target(e));
-    media_volume_apply_percent(ui.active, lv_arc_get_value(arc), true, true);
+    const int requested=lv_arc_get_value(arc);
+    auto *context=ui.active;
+    if (!media_volume_action_allowed(context) || !espcontrol::media::volume_arc_interactive(
+          media_volume_effective_control_mode(context))) return;
+    media_volume_apply_percent(context, requested, true, true);
   }, LV_EVENT_VALUE_CHANGED, nullptr);
 
   ui.title_lbl = lv_label_create(ui.panel);
@@ -3747,16 +3864,18 @@ inline void media_volume_open_modal(MediaVolumeCtx *ctx) {
     ctx->icon_font, theme_display_color(current_theme().control_neutral), theme_display_color(current_theme().surface_primary), ctx->width_compensation_percent);
   lv_obj_add_event_cb(ui.minus_btn, [](lv_event_t *) {
     MediaVolumeModalUi &ui = media_volume_modal_ui();
-    if (ui.active) {
+    auto *context=ui.active;
+    if (media_volume_action_allowed(context)) {
       media_volume_apply_percent(
-        ui.active, ui.active->current_pct - 1, true, true);
+        context, context->current_pct - 1, true, true);
     }
   }, LV_EVENT_CLICKED, nullptr);
   lv_obj_add_event_cb(ui.plus_btn, [](lv_event_t *) {
     MediaVolumeModalUi &ui = media_volume_modal_ui();
-    if (ui.active) {
+    auto *context=ui.active;
+    if (media_volume_action_allowed(context)) {
       media_volume_apply_percent(
-        ui.active, ui.active->current_pct + 1, true, true);
+        context, context->current_pct + 1, true, true);
     }
   }, LV_EVENT_CLICKED, nullptr);
 
@@ -3764,4 +3883,5 @@ inline void media_volume_open_modal(MediaVolumeCtx *ctx) {
   media_volume_set_modal_value(ctx, ctx->current_pct);
   media_volume_refresh_controls(ctx);
   lv_obj_move_foreground(ui.overlay);
+  if (!media_volume_widgets_ready(ui.overlay)) media_volume_hide_modal();
 }

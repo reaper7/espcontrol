@@ -1,10 +1,17 @@
 import { state } from "../state/app_instance";
 import * as EspControlModel from "../model";
-import { configOptionValue, setCardColor, cardActiveColorMode, cardActiveColor, setCardActiveColor, withoutCardColorOptions } from "../model/config_primitives";
+import { configOptionValue, setConfigOptionValue, setCardColor, cardActiveColorMode, cardActiveColor, setCardActiveColor, withoutCardColorOptions } from "../model/config_primitives";
+import {
+    decodeSensorColorRules, encodeSensorColorRules, extendedSensorColorCondition, firstSensorColorRule, SENSOR_COLOR_RULES_OPTION,
+    SENSOR_THRESHOLD_COLORS_OPTION, sensorColorRulesSupported, sensorThresholdColorsSupported,
+    sensorThresholdNumber, sensorThresholdRules, validSensorColorEntity, validSensorColorRule,
+} from "../model/sensor_threshold_colors";
+import { LOCAL_SENSOR_SOURCE } from "../features/sensor_card_mode_controller";
 import { createColorSwatches } from "../components/color_swatches";
+import { createSensorColorRulesEditor, createSensorColorTest } from "../components/sensor_color_rules_editor";
 import { defaultCardBackgroundColor } from "../state/preview_theme";
 import { applySpans, CARD_SIZE_SINGLE, clearSpans } from "../model/grid";
-import { iconSlug, mdiIcon, textSpan } from "./ui_primitives";
+import { escHtml, iconSlug, mdiIcon, textSpan } from "./ui_primitives";
 import type { CardEditorDraftController } from "../features/card_editor_draft_controller";
 import type { CardEditorValidationController } from "../features/card_editor_validation_controller";
 import type { CardEditorSaveController } from "../features/card_editor_save_controller";
@@ -99,8 +106,8 @@ export function createButtonSettingsFeature(
         }
         renderButtonSettings(true);
     }
-    function renderColourSettings(panel: HTMLElement, idPrefix: string, value: () => string, onChange: (hex: string) => void, onReset?: () => void) {
-        var cardAppearance: any = disclosureSection("Custom Colours", idPrefix + "card-colours", false);
+    function renderColourSettings(panel: HTMLElement, idPrefix: string, value: () => string, onChange: (hex: string) => void, onReset?: () => void, title = "Custom Colours") {
+        var cardAppearance: any = disclosureSection(title, idPrefix + "card-colours", false);
         var cardColorEditor: any = document.createElement("div");
         cardColorEditor.className = "sp-card-color-editor";
         function saveCardColor(this: any, hex?: any) {
@@ -126,7 +133,7 @@ export function createButtonSettingsFeature(
         cardColorHeader.appendChild(resetCardColors);
         cardAppearance.section.appendChild(cardColorEditor);
         panel.appendChild(cardAppearance.panel);
-        return { editor: cardColorEditor, presets: presetGrid };
+        return { editor: cardColorEditor, section: cardAppearance.section, reset: resetCardColors };
     }
     function renderBackButtonSettings(this: any, container?: any, c?: any) {
         if (!c.isSub || c.selected[0] !== -2)
@@ -230,11 +237,14 @@ export function createButtonSettingsFeature(
         panel.className = "sp-panel";
         var idPrefix: any = c.isSub ? "sp-sp-inp-" : "sp-inp-";
         var requiredFields: any = [];
+        let syncThresholdVisibility: (() => void) | undefined;
+        let syncConditionalPrecision: (() => void) | undefined;
         function markDraftDirty(this: any) {
             cardEditorDraftController.markDirty(state.settingsDraft, draftKey);
         }
         function saveField(this: any, field?: any, val?: any) {
             markDraftDirty();
+            if (field === "precision") syncConditionalPrecision?.();
         }
         function fieldContainer(this: any, input?: any) {
             return input && input.closest ? input.closest(".sp-field") : null;
@@ -424,13 +434,16 @@ export function createButtonSettingsFeature(
             return true;
         }
         function saveResultSucceeded(this: any, result?: any) {
-            return result !== "authentication-required" && result !== "conflict" &&
-                result !== "too-large" && result !== "failed" && result !== "unsupported";
+            return typeof result === "string" ? result === "saved" || result === "mirror-failed" : result !== false;
         }
         function applySettingsDraft(this: any) {
             if (!state.settingsDraft || state.settingsDraft.key !== draftKey)
                 return Promise.resolve(false);
             var draft: any = state.settingsDraft;
+            if (draft.button.type === "subpage" && !codec.canCreateSubpage(c.isSub ? state.editingSubpage : null)) {
+                showBanner("Subpages are not available at this level on this firmware.", "error");
+                return Promise.resolve(false);
+            }
             var originalGrid: any = c.grid.slice();
             var originalButtons: any = c.buttons.map(cloneButtonConfig);
             var originalSizes: any = Object.assign({}, c.sizes || {});
@@ -865,55 +878,261 @@ export function createButtonSettingsFeature(
             });
             panel.appendChild(patternField.field);
         }
+        const hasConditionalColourSettings = b.type === "sensor" && b.sensor !== LOCAL_SENSOR_SOURCE;
+        let colourControls: ReturnType<typeof renderColourSettings> | undefined;
+        let resetConditionalColours: (() => void) | undefined;
         if (b.type !== "image" && b.type !== "wifi_qr_card") {
-            var colourControls = renderColourSettings(panel, idPrefix, () =>
+            let refreshActiveColourControls: (() => void) | undefined;
+            // Keep the draft choice while Matching or Global is selected.
+            let customActiveColor = configOptionValue(b.options, "card_on_color");
+            colourControls = renderColourSettings(panel, idPrefix, () =>
                 configOptionValue(b.options, "card_off_color") || defaultCardBackgroundColor(b.type || "", state),
                 (hex: string) => {
                     b.options = setCardColor(b.options, hex);
-                    activeColorPicker._syncColor();
+                    refreshActiveColourControls?.();
                     saveField("options", b.options);
                     renderPreview();
                 }, () => {
                     b.options = withoutCardColorOptions(b.options);
+                    resetConditionalColours?.();
                     customActiveColor = "";
+                    refreshActiveColourControls?.();
+                    saveField("options", b.options);
+                    renderPreview();
+                }, hasConditionalColourSettings ? "Colours" : "Custom Colours");
+            if (b.type !== "flights") {
+                var activeColorField = document.createElement("div");
+                activeColorField.className = "sp-field";
+                activeColorField.appendChild(fieldLabel("Active state colour", idPrefix + "active-colour"));
+                var activeColorTabs = segmentControl([
+                    ["matching", "Matching"], ["theme", "Global"], ["custom", "Custom"],
+                ], cardActiveColorMode(b.options), function (mode: "matching" | "theme" | "custom") {
+                    b.options = setCardActiveColor(b.options, mode, customActiveColor);
                     syncActiveColorControls();
                     saveField("options", b.options);
                     renderPreview();
                 });
-            var activeColorField = document.createElement("div");
-            activeColorField.className = "sp-field";
-            activeColorField.appendChild(fieldLabel("Active state colour", idPrefix + "active-colour"));
-            var customActiveColor = configOptionValue(b.options, "card_on_color");
-            var activeColorTabs = segmentControl([
-                ["matching", "Matching"], ["theme", "Global"], ["custom", "Custom"],
-            ], cardActiveColorMode(b.options), function (mode: "matching" | "theme" | "custom") {
-                b.options = setCardActiveColor(b.options, mode, customActiveColor);
-                syncActiveColorControls();
-                saveField("options", b.options);
-                renderPreview();
-            });
-            activeColorTabs.segment.id = idPrefix + "active-colour";
-            activeColorTabs.segment.setAttribute("role", "group");
-            activeColorTabs.segment.setAttribute("aria-label", "Active state colour");
-            activeColorField.appendChild(activeColorTabs.segment);
-            var activeColorPicker = createColorSwatches(() => customActiveColor || cardActiveColor(b.options, state.onColor), function (hex) {
-                customActiveColor = hex;
-                b.options = setCardActiveColor(b.options, "custom", hex);
-                saveField("options", b.options);
-                renderPreview();
-            }, "Active state colour presets", "active");
-            activeColorField.appendChild(activeColorPicker);
-            function syncActiveColorControls() {
-                var mode = cardActiveColorMode(b.options);
-                for (var key in activeColorTabs.buttons) {
-                    activeColorTabs.buttons[key].classList.toggle("active", key === mode);
-                    activeColorTabs.buttons[key].setAttribute("aria-pressed", String(key === mode));
+                activeColorTabs.segment.id = idPrefix + "active-colour";
+                activeColorTabs.segment.setAttribute("role", "group");
+                activeColorTabs.segment.setAttribute("aria-label", "Active state colour");
+                activeColorField.appendChild(activeColorTabs.segment);
+                var activeColorPicker = createColorSwatches(() => customActiveColor || cardActiveColor(b.options, state.onColor), function (hex) {
+                    customActiveColor = hex;
+                    b.options = setCardActiveColor(b.options, "custom", hex);
+                    saveField("options", b.options);
+                    renderPreview();
+                }, "Active state colour presets", "active");
+                activeColorField.appendChild(activeColorPicker);
+                function syncActiveColorControls() {
+                    var mode = cardActiveColorMode(b.options);
+                    for (var key in activeColorTabs.buttons) {
+                        activeColorTabs.buttons[key].classList.toggle("active", key === mode);
+                        activeColorTabs.buttons[key].setAttribute("aria-pressed", String(key === mode));
+                    }
+                    activeColorPicker.style.display = mode === "custom" ? "" : "none";
+                    activeColorPicker._syncColor();
                 }
-                activeColorPicker.style.display = mode === "custom" ? "" : "none";
-                activeColorPicker._syncColor();
+                refreshActiveColourControls = syncActiveColorControls;
+                syncActiveColorControls();
+                colourControls.editor.appendChild(activeColorField);
             }
-            syncActiveColorControls();
-            colourControls.editor.appendChild(activeColorField);
+        }
+        if (hasConditionalColourSettings && colourControls) {
+            const { editor: staticEditor, section, reset } = colourControls;
+            const saved = configOptionValue(b.options, SENSOR_THRESHOLD_COLORS_OPTION);
+            const [lowerValue = "", upperValue = "", ...savedColours] = saved.split("/");
+            const savedRules = decodeSensorColorRules(configOptionValue(b.options, SENSOR_COLOR_RULES_OPTION));
+            const advanced = savedRules ?? { entity: "", rules: [] };
+            const canUseRules = configPersistence.supportsSensorColorRules();
+            const extended = configPersistence.supportsExtendedSensorColorRules();
+            const conditionalEditor = document.createElement("div");
+            conditionalEditor.className = "sp-card-color-editor";
+            const settings = document.createElement("div");
+            settings.className = "sp-card-color-editor";
+            const simpleSupported = () => sensorThresholdColorsSupported(b.precision);
+            const supported = () => simpleSupported() || (canUseRules && sensorColorRulesSupported(b.precision, extended));
+            let mode = savedRules || !simpleSupported() ? "rules" : "thresholds";
+            let colourTab: "static" | "conditional" = saved || savedRules ? "conditional" : "static";
+            const useRules = () => mode === "rules" || !simpleSupported();
+            const isActive = () => supported() && colourTab === "conditional";
+            const simpleActive = () => isActive() && !useRules();
+            const rulesActive = () => isActive() && useRules();
+
+            function thresholdField(label: string, suffix: string, value: string): HTMLInputElement {
+                const input = textInput(idPrefix + suffix, value);
+                input.type = "number";
+                input.step = "any";
+                settings.appendChild(fieldWithControl(label, input.id, input));
+                input.addEventListener("input", updateThresholds);
+                return input;
+            }
+
+            const lower = thresholdField("Lower threshold", "threshold-lower", lowerValue);
+            const upper = thresholdField("Upper threshold", "threshold-upper", upperValue);
+            const validLower = () => Number.isFinite(sensorThresholdNumber(lower.value));
+            const validUpper = () => Number.isFinite(sensorThresholdNumber(upper.value)) &&
+                (!validLower() || sensorThresholdNumber(lower.value) < sensorThresholdNumber(upper.value));
+            requireField(lower, "Enter a valid lower threshold.", simpleActive, validLower);
+            requireField(upper, "Enter an upper threshold greater than the lower threshold.", simpleActive, validUpper);
+
+            const rangeLabels = ["Below lower threshold", "Within range (inclusive)", "Above upper threshold"];
+            const colours = rangeLabels.map((label, index) => {
+                const colour = { value: savedColours[index] || "" };
+                const picker = createColorSwatches(colour.value, hex => {
+                    colour.value = hex;
+                    clearFieldError(picker);
+                    updateThresholds();
+                }, label);
+                picker.id = idPrefix + "threshold-colour-" + index;
+                picker.tabIndex = -1;
+                settings.appendChild(fieldWithControl(label, undefined, picker));
+                requireField(picker, "Choose a colour for this range.", simpleActive, () => Boolean(colour.value));
+                return { colour, picker };
+            });
+
+            const simpleValue = () => [lower.value, upper.value, ...colours.map(({ colour }) => colour.value)].join("/");
+            const thresholdsReady = () => validLower() && validUpper() && colours.every(({ colour }) => colour.value);
+            const renderTestCard = (sample: string | null) => {
+                const preview: any = cardRegistry.definitions.sensor?.renderPreview?.(b, {
+                    escHtml, cardSize: CARD_SIZE_SINGLE, sensorSampleValue: sample,
+                });
+                return (preview?.iconHtml || "") + (preview?.labelHtml || "");
+            };
+            const normalColour = (fallback: string) => {
+                const theme = defaultCardBackgroundColor("sensor", state);
+                return fallback === "theme" ? theme : fallback || configOptionValue(b.options, "card_off_color") || theme;
+            };
+            const thresholdTest = createSensorColorTest(idPrefix + "threshold-colour", fields, true, renderTestCard);
+            settings.appendChild(thresholdTest.element);
+            thresholdTest.sample.addEventListener("input", refreshThresholdTest);
+            function refreshThresholdTest() {
+                const ready = thresholdsReady();
+                const match = ready ? firstSensorColorRule(sensorThresholdRules(simpleValue()), thresholdTest.sample.value) : null;
+                const message = match ? rangeLabels[match.index] + " · #" + match.color :
+                    ready ? "Normal card colour" : "Set both thresholds and choose all three colours to preview.";
+                thresholdTest.show(message, match?.color, match?.color || normalColour(""));
+            }
+            const rulesEditor = createSensorColorRulesEditor(idPrefix, advanced, fields, entityInput, updateThresholds,
+                extended, renderTestCard, normalColour);
+            const validRules = () => canUseRules && advanced.rules.length > 0 &&
+                advanced.rules.every(rule => validSensorColorRule(rule) &&
+                    (extended || !extendedSensorColorCondition(rule.condition))) && (extended || !advanced.fallback);
+            requireField(rulesEditor.entity, "Enter a Home Assistant entity ID.", rulesActive,
+                () => validSensorColorEntity(advanced.entity));
+            requireField(rulesEditor.rules, canUseRules
+                ? "Add at least one rule and complete its condition and colour."
+                : "Update the panel firmware to save advanced colour rules.", rulesActive, validRules);
+            const modeField = selectField("Colour mode", idPrefix + "threshold-colour-mode",
+                [["thresholds", "Thresholds"], ["rules", "Advanced rules"]], mode, () => {
+                    mode = modeField.select.value;
+                    if (useRules() && !advanced.rules.length && thresholdsReady()) {
+                        advanced.rules = sensorThresholdRules(simpleValue());
+                        rulesEditor.refresh();
+                    }
+                    syncThresholdVisibility?.();
+                    updateThresholds();
+                });
+
+            const tabs = segmentControl([["static", "Static"], ["conditional", "Conditional"]], colourTab,
+                (next: "static" | "conditional") => {
+                    colourTab = next;
+                    if (!simpleSupported()) mode = "rules";
+                    syncThresholdVisibility?.();
+                    updateThresholds();
+                });
+            tabs.segment.setAttribute("role", "tablist");
+            tabs.segment.setAttribute("aria-label", "Card colours");
+            const panels = { static: staticEditor, conditional: conditionalEditor };
+            for (const name of ["static", "conditional"] as const) {
+                const tab = tabs.buttons[name] as HTMLButtonElement;
+                const editor = panels[name] as HTMLElement;
+                tab.id = idPrefix + name + "-colours-tab";
+                editor.id = idPrefix + name + "-colours";
+                tab.setAttribute("role", "tab");
+                tab.setAttribute("aria-controls", editor.id);
+                tab.addEventListener("keydown", event => {
+                    let target: "static" | "conditional";
+                    if (event.key === "Home") target = "static";
+                    else if (event.key === "End") target = "conditional";
+                    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                        target = name === "static" ? "conditional" : "static";
+                    } else return;
+                    event.preventDefault();
+                    tabs.buttons[target].click();
+                    tabs.buttons[target].focus();
+                });
+            }
+
+            function updateThresholds() {
+                b.options = setConfigOptionValue(b.options, SENSOR_THRESHOLD_COLORS_OPTION, simpleActive() ? simpleValue() : "");
+                b.options = setConfigOptionValue(b.options, SENSOR_COLOR_RULES_OPTION,
+                    rulesActive() ? encodeSensorColorRules(advanced, !sensorColorRulesSupported(b.precision)) : "");
+                if (!simpleActive() || validUpper()) clearFieldError(upper);
+                if (validRules()) clearFieldError(rulesEditor.rules);
+                saveField("options", b.options);
+                refreshThresholdTest();
+                renderPreview();
+            }
+
+            syncThresholdVisibility = () => {
+                const applies = supported();
+                if (!applies || (!simpleSupported() && mode === "thresholds")) colourTab = "static";
+                tabs.segment.style.display = applies ? "" : "none";
+                for (const name of ["static", "conditional"] as const) {
+                    const tab = tabs.buttons[name] as HTMLButtonElement;
+                    const editor = panels[name] as HTMLElement;
+                    const selected = name === colourTab;
+                    tab.classList.toggle("active", selected);
+                    tab.setAttribute("aria-selected", String(selected));
+                    tab.tabIndex = selected ? 0 : -1;
+                    editor.style.display = selected ? "" : "none";
+                    if (applies) {
+                        editor.setAttribute("role", "tabpanel");
+                        editor.setAttribute("aria-labelledby", tab.id);
+                    } else {
+                        editor.removeAttribute("role");
+                        editor.removeAttribute("aria-labelledby");
+                    }
+                }
+                reset.style.display = extended || colourTab === "static" ? "" : "none";
+                modeField.select.value = mode;
+                modeField.field.hidden = !isActive() || !simpleSupported() || (!canUseRules && !savedRules);
+                settings.style.display = simpleActive() ? "" : "none";
+                rulesEditor.element.style.display = rulesActive() ? "" : "none";
+                refreshThresholdTest();
+                rulesEditor.refreshPreview();
+            };
+            if (extended) {
+                resetConditionalColours = () => {
+                    advanced.rules = [];
+                    advanced.entity = "";
+                    advanced.fallback = "";
+                    lower.value = "";
+                    upper.value = "";
+                    clearFieldError(lower);
+                    clearFieldError(upper);
+                    clearFieldError(rulesEditor.entity);
+                    clearFieldError(rulesEditor.rules);
+                    for (const { colour, picker } of colours) {
+                        colour.value = "";
+                        picker._syncColor("");
+                        clearFieldError(picker);
+                    }
+                    mode = simpleSupported() ? "thresholds" : "rules";
+                    colourTab = "static";
+                    rulesEditor.refresh();
+                    syncThresholdVisibility?.();
+                    updateThresholds();
+                };
+            }
+            conditionalEditor.append(modeField.field, settings, rulesEditor.element);
+            section.prepend(tabs.segment);
+            section.appendChild(conditionalEditor);
+            syncThresholdVisibility();
+            syncConditionalPrecision = () => {
+                syncThresholdVisibility?.();
+                updateThresholds();
+            };
         }
         groupCardSettingsFields(panel, idPrefix);
         var saveRow: any = document.createElement("div");

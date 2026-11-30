@@ -12,11 +12,18 @@ const { freshWebOutputDir } = require("./web_source");
 const ROOT = path.resolve(__dirname, "..");
 const {
   createPanelConfigBackupPayload,
+  decodePanelConfigBackupPayload,
   decodePanelConfig,
   encodePanelConfig,
   activeCardColor,
   decodeConfigField,
 } = loadTypeScriptModule(path.join(ROOT, "src", "webserver", "model", "index.ts"));
+const { convertNativeV1ToV2, convertNativeV2ToV1, encodePanelPageDocument, decodePanelPageDocument, panelPageDocumentDepth } = loadTypeScriptModule(
+  path.join(ROOT, "src", "webserver", "model", "panel_config_conversion.ts"),
+);
+const { createNativeConfigBackupPayload, decodeNativeConfigBackupPayload } = loadTypeScriptModule(
+  path.join(ROOT,"src/webserver/model/native_config_backup.ts"),
+);
 const MANIFEST_PATH = path.join(ROOT, "devices", "manifest.json");
 const WEB_OUTPUT_DIR = freshWebOutputDir();
 const FAILURE_DIR = path.join(ROOT, ".cache", "web-browser-smoke");
@@ -107,6 +114,7 @@ function nativeConfigState(slug) {
       settings: { button_order: "1,2,3w,4,5,6" },
     },
     generation: 1,
+    preservesInactiveRecords: true,
     puts: [],
     requests: [],
   };
@@ -252,10 +260,15 @@ async function installRoutes(context, slug, options = {}) {
     `${slug}: generated web UI does not exist at ${scriptPath}`,
   );
   const webAssetManifest = JSON.parse(fs.readFileSync(webAssetManifestPath, "utf8"));
-  const immutableBundlePath = path.join(
+  const immutableBundlePath = options.bundlePath || path.join(
     WEB_OUTPUT_DIR,
     webAssetManifest.bundles[0].path,
   );
+  if (options.bundlePath) {
+    const hash=require("crypto").createHash("sha256").update(fs.readFileSync(options.bundlePath)).digest("hex");
+    for (const entry of webAssetManifest.bundles.filter(entry=>entry.firmwareVersions.includes("dev")))
+      Object.assign(entry,{id:hash,sha256:hash,path:`bundles/${hash}/www.js`});
+  }
 
   await context.route("**/*", async (route) => {
     const requestUrl = new URL(route.request().url());
@@ -369,11 +382,17 @@ async function installRoutes(context, slug, options = {}) {
         contentType: "application/json",
         body: JSON.stringify({
           api: { version: 1 },
+          card_colors: { rules_version: 1, extended_rules: options.extendedSensorColours || undefined },
           reset: options.resetState ? { modes: ["customization", "factory"], status: "/api/v1/reset" } : undefined,
           identity: options.identityState ? { version: 1 } : undefined,
           screensaver_pin: options.screensaverPinState ? { version: 1 } : undefined,
-          configuration: { read: true, write: true, document_versions: [1],
-            max_record_body_bytes: nativeState.maxRecordBodyBytes },
+          configuration: { read: true, write: true, document_versions: nativeState.documentVersions || [1],
+            preserves_inactive_records: nativeState.preservesInactiveRecords,
+            max_record_body_bytes: nativeState.maxRecordBodyBytes, max_v2_document_bytes: 524288,
+            max_durable_document_bytes: nativeState.maxDurableDocumentBytes,
+            max_navigation_depth: nativeState.readDepth,
+            writable_navigation_depth: nativeState.writeDepth,
+            durable_document_version: nativeState.durableVersion },
           web_assets: { versions: [1] },
         }),
       });
@@ -402,8 +421,22 @@ async function installRoutes(context, slug, options = {}) {
       requestUrl.hostname === "espcontrol.test" &&
       requestUrl.pathname === "/api/v1/config"
     ) {
+      const version = Number(route.request().headers()["x-panel-config-version"] || 1);
+      const versions = nativeState.documentVersions || [1];
+      if (!versions.includes(version)) {
+        await route.fulfill({ status: route.request().method() === "PUT" ? 415 : 406, body: "unsupported version" });
+        return;
+      }
+      const etag = () => `"${version === 2 ? "v2-" : ""}${nativeState.generation}"`;
+      if (version === 1 && nativeState.readDepth === 2 && panelPageDocumentDepth(nativeState.document) > 1) {
+        await route.fulfill({status:422,body:"nested document requires version two"});return;
+      }
       if (route.request().method() === "PUT") {
-        const expected = `"${nativeState.generation}"`;
+        if (nativeState.rejectNextStatus) {
+          const status = nativeState.rejectNextStatus; delete nativeState.rejectNextStatus;
+          await route.fulfill({status,body:"configuration rejected"});return;
+        }
+        const expected = etag();
         const supplied = route.request().headers()["if-match"];
         if (supplied !== expected) {
           await route.fulfill({ status: 409, body: "generation conflict" });
@@ -411,23 +444,30 @@ async function installRoutes(context, slug, options = {}) {
         }
         const body = route.request().postDataBuffer();
         assert(body, `${slug}: native configuration PUT has a binary body`);
-        nativeState.document = decodePanelConfig(new Uint8Array(body));
+        const input = new Uint8Array(body);
+        const candidate = version === 2 && nativeState.readDepth === 2
+          ? decodePanelPageDocument(input) : decodePanelConfig(version === 2 ? convertNativeV2ToV1(input) : input);
+        if (nativeState.beforeCommit) await nativeState.beforeCommit(candidate);
+        nativeState.document = candidate;
         nativeState.generation += 1;
         nativeState.puts.push({
           generation: nativeState.generation,
+          version,
           document: JSON.parse(JSON.stringify(nativeState.document)),
         });
         await route.fulfill({
           status: 204,
-          headers: { ETag: `"${nativeState.generation}"` },
+          headers: { ETag: etag(), "X-Panel-Config-Version": String(version) },
         });
         return;
       }
+      if (nativeState.beforeRead) await nativeState.beforeRead();
       await route.fulfill({
         status: 200,
         contentType: "application/vnd.espcontrol.panel-config",
-        headers: { ETag: `"${nativeState.generation}"` },
-        body: Buffer.from(encodePanelConfig(nativeState.document)),
+        headers: { ETag: etag(), "X-Panel-Config-Version": String(version) },
+        body: Buffer.from(version === 2 && nativeState.readDepth === 2 ? encodePanelPageDocument(nativeState.document)
+          : version === 2 ? convertNativeV1ToV2(encodePanelConfig(nativeState.document)) : encodePanelConfig(nativeState.document)),
       });
       return;
     }
@@ -488,6 +528,14 @@ async function installRoutes(context, slug, options = {}) {
         contentType: "application/javascript",
         body: fs.readFileSync(immutableBundlePath, "utf8"),
       });
+      return;
+    }
+    if (requestUrl.hostname === "espcontrol.test" && route.request().method() === "GET" &&
+        /^\/(?:number|select|switch|sensor|text_sensor|light|button|update)\/[^/]+$/.test(requestUrl.pathname)) {
+      // This SSE fixture does not expose these optional REST entities.
+      // A missing entity is 404, not a successful empty JSON response.
+      options.expectedMissingEntityUrls?.add(requestUrl.href);
+      await route.fulfill({ status: 404, body: "Not found" });
       return;
     }
     if (requestUrl.hostname === "espcontrol.test") {
@@ -1828,6 +1876,17 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
     `${label}: cover art secondary entity should begin inside its collapsed panel`,
   );
   await screensaverSettings.locator("> .sp-disclosure-button").click();
+  const trackControls = screensaverSettings.locator("#sp-set-ss-track-controls");
+  assert.strictEqual(await trackControls.isChecked(), false, `${label}: track controls should be off by default`);
+  for (const action of ["turn_on", "turn_off"]) {
+    const beforeTrackControls = posts.length;
+    await screensaverSettings.locator("#sp-set-ss-track-controls + .sp-toggle-track").click();
+    await waitForPost(posts, {
+      domain: "switch",
+      name: "screen_saver__cover_art_track_controls",
+      action,
+    }, `${label}: save track controls ${action}`, beforeTrackControls);
+  }
   assert.strictEqual(await coverArtCard.locator("#sp-set-cover-art-clock-overlay").count(), 0,
     `${label}: media Cover Art must not offer the camera clock overlay`);
   assert(
@@ -2483,10 +2542,11 @@ async function assertEmptyCellSettings(page, posts, label) {
   );
   const addPill = emptyCell.locator(".sp-add-pill");
   await page.mouse.move(0, 0);
-  assert.strictEqual(
-    await addPill.evaluate((el) => getComputedStyle(el).opacity),
-    "0",
-    `${label}: empty-slot add control is hidden until hover`,
+  // The add control fades out after the pointer leaves the empty slot.
+  await page.waitForFunction(
+    (el) => getComputedStyle(el).opacity === "0",
+    await addPill.elementHandle(),
+    { timeout: 2000 },
   );
   await emptyCell.hover();
   await page.waitForFunction(
@@ -3024,6 +3084,17 @@ async function assertContextColourPicker(browser, testCase) {
       await menu.locator('[data-color="64AD54"]').click();
       await waitForSaved(() => [1, 2].every(slot => storedButton(slot)?.includes("card_off_color=64AD54")));
       assert(storedButton(2).includes("sensor.energy"), `${label}: bulk recolour keeps card configuration`);
+      if (testCase.slots >= 10) {
+        await card(1).click({ button: "right" });
+        await menu.getByText("Duplicate 2 Cards", { exact: true }).click();
+        const copies = await boxSelectedSlots(page);
+        assert.strictEqual(copies.length, 2, `${label}: duplicate selects both copies`);
+        assert(copies.every(slot => slot > 6), `${label}: duplicates receive unused slots`);
+        await waitForSaved(() => copies.every(slot => storedButton(slot)?.includes("card_off_color=64AD54")));
+        assert(copies.some(slot => storedButton(slot).includes("light.kitchen")));
+        assert(copies.some(slot => storedButton(slot).includes("sensor.energy")));
+        assert(await card(1).isVisible() && await card(2).isVisible(), `${label}: both originals remain visible`);
+      }
       await page.locator(".sp-brand").click();
       await page.locator('.sp-main [data-slot="3"] .sp-subpage-badge').click();
       await page.locator(".sp-back-btn").waitFor();
@@ -3034,6 +3105,16 @@ async function assertContextColourPicker(browser, testCase) {
       await openPicker(card(1));
       await menu.locator('[data-color="DA5125"]').click();
       await waitForSaved(() => storedSubpage()?.includes("card_off_color=DA5125"));
+      if (testCase.slots >= 10) {
+        await card(1).click({ button: "right" });
+        await menu.getByText("Duplicate", { exact: true }).click();
+        await waitForSaved(() => storedSubpage()?.match(/light\.kitchen/g)?.length === 2);
+        await card(1).click({ modifiers: ["ControlOrMeta"] });
+        await card(1).click({ button: "right" });
+        await menu.getByText("Duplicate 2 Cards", { exact: true }).click();
+        assert.deepStrictEqual((await boxSelectedSlots(page)).sort(), [3, 4], `${label}: both subpage copies are selected`);
+        await waitForSaved(() => storedSubpage()?.match(/card_off_color=DA5125/g)?.length === 4);
+      }
       await page.locator(".sp-brand").click();
       await openPicker(page.locator(".sp-back-btn"));
       await menu.locator('[data-color="3C64DE"]').click();
@@ -3264,9 +3345,13 @@ async function assertCardActiveColourControls(page, posts, label) {
   await background.locator('[data-color="212121"]').click();
   assert.strictEqual(await card.evaluate(el => el.style.getPropertyValue("--card-active-color")), "#FFFFFF",
     `${label}: changing the background retains a separate active colour`);
-  await tabs.getByRole("button", { name: "Matching", exact: true }).click();
-  await tabs.getByRole("button", { name: "Custom", exact: true }).click();
-  assert.strictEqual(await active.locator('input[type="color"]').inputValue(), "#ffffff");
+  for (const mode of ["Matching", "Global"]) {
+    await tabs.getByRole("button", { name: mode, exact: true }).click();
+    await tabs.getByRole("button", { name: "Custom", exact: true }).click();
+    assert.strictEqual(await card.evaluate(el => el.style.getPropertyValue("--card-active-color")), "#FFFFFF",
+      `${label}: returning from ${mode} restores the draft custom colour in the preview`);
+    assert.strictEqual(await active.locator('input[type="color"]').inputValue(), "#ffffff");
+  }
   assert(posts.length > before, `${label}: saving the matching default persists the draft`);
   assert.strictEqual(posts.length, afterDefaultSave, `${label}: colour edits stay in the draft until Save`);
   await page.getByRole("button", { name: "Save", exact: true }).click();
@@ -3282,6 +3367,11 @@ async function assertCardActiveColourControls(page, posts, label) {
   await page.getByRole("button", { name: "Reset colours to defaults", exact: true }).click();
   assert.strictEqual(await active.isVisible(), false);
   assert.strictEqual(await tabs.getByRole("button", { name: "Matching", exact: true }).getAttribute("aria-pressed"), "true");
+  await background.locator('[data-color="6036B2"]').click();
+  await tabs.getByRole("button", { name: "Custom", exact: true }).click();
+  assert.strictEqual(await card.evaluate(el => el.style.getPropertyValue("--card-active-color")), "#A086D1",
+    `${label}: reset discards the draft custom colour`);
+  await page.getByRole("button", { name: "Reset colours to defaults", exact: true }).click();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
 }
@@ -3479,7 +3569,7 @@ async function assertSliderActiveColours(page, label) {
         { id: "select-screen__theme_mode", state: theme, value: theme },
         ...types.map((type, index) => ({
           id: `text-button_${index + 1}_config`,
-          state: `light.test;${type};Lightbulb;Auto;;;${type};;card_off_color=313131,card_active_color=${mode},card_on_color=FFFFFF`,
+          state: `${type === "slider" && theme === "Light" ? "input_number.test" : "light.test"};${type};Lightbulb;Auto;;;${type};;card_off_color=313131,card_active_color=${mode},card_on_color=FFFFFF`,
         })),
       ];
       if (renderWhileHidden) {
@@ -3496,7 +3586,10 @@ async function assertSliderActiveColours(page, label) {
         fillBottom: card.querySelector(".sp-slider-fill").getBoundingClientRect().bottom,
         trackTop: card.querySelector(".sp-slider-track").getBoundingClientRect().top,
         trackBottom: card.querySelector(".sp-slider-track").getBoundingClientRect().bottom,
-        texts: Array.from(card.querySelectorAll(".sp-btn-icon,.sp-btn-label")).map(label => ({
+        sublabel: card.querySelector(".sp-card-sublabel")?.textContent,
+        sublabelBelowName: card.querySelector(".sp-card-sublabel")?.getBoundingClientRect().top >
+          card.querySelector(".sp-btn-label").getBoundingClientRect().bottom,
+        texts: Array.from(card.querySelectorAll(".sp-btn-icon,.sp-btn-label,.sp-card-sublabel")).map(label => ({
           gradient: label.style.backgroundImage,
           clip: getComputedStyle(label).backgroundClip,
         })),
@@ -3504,6 +3597,10 @@ async function assertSliderActiveColours(page, label) {
       for (const [index, card] of rendered.entries()) {
         assert.strictEqual(card.fill, mode === "matching" ? "#767676" : "#FFFFFF", `${label}: ${theme}/${types[index]}/${mode} fill`);
         const fromTop = types[index] === "cover";
+        if (types[index] === "slider") {
+          assert.strictEqual(card.sublabel, theme === "Light" ? "21.5" : "80%", label + ": Slider preview shows a sample value");
+          assert(card.sublabelBelowName, label + ": Slider value sits below the name");
+        }
         assert(Math.abs(fromTop ? card.fillTop - card.trackTop : card.fillBottom - card.trackBottom) < .1,
           `${label}: ${types[index]} fill grows from the ${fromTop ? "top" : "bottom"}`);
         if (mode !== "matching") {
@@ -6348,8 +6445,9 @@ async function assertNativeLayoutStartup(browser, testCase) {
   }
 }
 
-async function assertNativeProfileJourney(browser, testCase) {
+async function assertNativeProfileJourney(browser, testCase, documentVersions = [1]) {
   const nativeState = nativeConfigState(testCase.slug);
+  nativeState.documentVersions = documentVersions;
   const context = await browser.newContext({ viewport: testCase.viewport });
   await installRoutes(context, testCase.slug, { nativeState });
   const page = await context.newPage();
@@ -6484,8 +6582,117 @@ async function assertNativeProfileJourney(browser, testCase) {
       `${testCase.name}: restored backup survives a reload`,
     );
     assert.deepStrictEqual(errors, [], `${testCase.name}: native journey has no browser errors`);
+    assert(nativeState.puts.length > 0 && nativeState.puts.every(put => put.version === (documentVersions.includes(2) ? 2 : 1)),
+      `${testCase.name}: every editor save and backup restore uses the negotiated representation`);
   } finally {
     await context.close();
+  }
+}
+
+async function assertNativeBackupPreservation(browser, testCase, documentVersions = [1]) {
+  const nativeState = nativeConfigState(testCase.slug);
+  nativeState.documentVersions = documentVersions;
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  await installRoutes(context, testCase.slug, { nativeState });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await installFakeEventSource(page);
+  try {
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, { waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    // Another browser saves a record before its SSE projection reaches this editor.
+    nativeState.document.buttons[1] = "light.other;Saved elsewhere;Lightbulb;Auto";
+    nativeState.document.settings.button_order = "1,3";
+    nativeState.document.settings.button_on_color = "123ABC";
+    nativeState.document.settings.future_native_setting = "温度🌡️".repeat(100);
+    nativeState.document.buttons[testCase.slots] = "sensor.inactive;Inactive;Gauge;Auto;;;sensor";
+    nativeState.document.subpages[testCase.slots] = "~B,1|,light.hidden,Hidden,Lightbulb,Auto";
+    const expectedBytes = encodePanelConfig(nativeState.document);
+    await openBackupControls(page);
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    const backup = JSON.parse(fs.readFileSync(await (await downloadPromise).path(), "utf8"));
+    assert.deepStrictEqual(Array.from(decodePanelConfigBackupPayload(backup.native_config)), Array.from(expectedBytes),
+      `${testCase.name}: exported native bytes include unknown settings and inactive records`);
+    assert.strictEqual(backup.buttons[0].label, "Saved elsewhere", "portable cards project the same saved document");
+    assert.strictEqual(backup.button_order, "1,3", "portable order projects the saved document");
+    assert.strictEqual(backup.button_on_color, "123ABC", "portable colour projects the saved document");
+    assert((await page.locator('.sp-main [data-slot="1"]').textContent()).includes("Kitchen"),
+      "exporting a current snapshot does not mutate the editor's displayed state");
+
+    const unexpectedDownloads = [];
+    page.on("download", download => unexpectedDownloads.push(download.suggestedFilename()));
+    const configPath = "http://espcontrol.test/api/v1/config";
+    const failExport = async (reply) => {
+      await context.route(configPath, route => route.fulfill(reply));
+      await page.locator(".sp-banner").evaluate(node => { node.className = "sp-banner"; node.textContent = ""; });
+      await page.getByRole("button", { name: "Export", exact: true }).click();
+      await page.getByText("Could not export the backup. Check that changes have saved and the panel is connected, then try again.", { exact: true }).waitFor();
+      assert.deepStrictEqual(unexpectedDownloads, [], "an unreadable native document cannot download a partial backup");
+      await context.unroute(configPath);
+    };
+    for (const status of [401, 403, 404, 503]) await failExport({ status, body: "unavailable" });
+    await failExport({ status: 200, body: Buffer.from([1, 2, 3]) });
+    await failExport({ status: 200, body: Buffer.from(encodePanelConfig({
+      ...nativeState.document, deviceProfile: "different-panel",
+    })) });
+    const retryDownload = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export", exact: true }).click();
+    await retryDownload;
+    assert.strictEqual(unexpectedDownloads.length, 1, "export recovers when the saved document becomes readable");
+    assert.strictEqual(nativeState.puts.length, 0, "backup export never writes panel configuration");
+    assert.deepStrictEqual(errors, [], "snapshot export has no browser errors");
+  } finally { await context.close(); }
+}
+
+async function assertRetainedBackupAdmission(browser, testCase) {
+  const message = "This backup needs newer panel firmware to restore all saved cards and settings. Update the panel before importing it. No backup settings were changed.";
+  for (const mode of ["missing", "false", "malformed", "missing-portable", "current-v1", "current-v2", "legacy", "legacy-native-setting"]) {
+    const nativeState = nativeConfigState(testCase.slug);
+    nativeState.documentVersions = mode === "current-v2" ? [1, 2] : [1];
+    nativeState.preservesInactiveRecords = mode.startsWith("current") ? true
+      : mode === "false" ? false : mode === "malformed" ? "true" : undefined;
+    const legacy = mode.startsWith("legacy");
+    const accepted = mode.startsWith("current") || mode === "missing-portable";
+    const context = await browser.newContext({ viewport: testCase.viewport });
+    await installRoutes(context, testCase.slug, legacy ? {} : { nativeState });
+    const page = await context.newPage();const errors = [], posts = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await installFakeEventSource(page);
+    try {
+      await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector("#sp-app");
+      await page.waitForFunction(() => window.__eventSources?.length > 0);
+      if (!legacy) await seedNativeDocument(page, nativeState);
+      const backup = backupFixture(testCase.slug, testCase.slots, testCase.slug);
+      delete backup.settings;delete backup.screen;
+      const document = decodePanelConfig(decodePanelConfigBackupPayload(backup.native_config));
+      document.settings.future_retained = "温度 🌡️";
+      if (mode !== "legacy-native-setting" && mode !== "missing-portable") {
+        document.buttons[31] = "";
+        document.buttons[32] = "sensor.hidden;Retained;Auto;Auto;;;sensor;;";
+        document.subpages[32] = "B|sensor.hidden:Retained:Auto:Auto:::sensor::";
+      }
+      backup.native_config = createPanelConfigBackupPayload(encodePanelConfig(document));
+      const before = JSON.stringify(nativeState.document), generation = nativeState.generation;
+      page.on("request", request => { if (request.method() === "POST") posts.push(request.url()); });
+      await importBackup(page, backup, `retained-backup-${mode}`);
+      if (accepted) {
+        await waitForNativeState(nativeState, () => nativeState.document.settings.future_retained === "温度 🌡️", "supported retained backup");
+        if (mode !== "missing-portable") assert.strictEqual(nativeState.document.buttons[31], "", "explicit empty records survive supported restores");
+        assert.strictEqual(nativeState.document.subpages[32], document.subpages[32]);
+        assert.strictEqual(nativeState.document.settings.future_retained, "温度 🌡️");
+      } else {
+        await page.getByText(message, { exact: true }).waitFor();
+        assert.strictEqual(nativeState.puts.length, 0, `${mode}: no native PUT`);
+        assert.deepStrictEqual(posts, [], `${mode}: no legacy or unrelated setting POST`);
+        assert.strictEqual(nativeState.generation, generation);
+        assert.strictEqual(JSON.stringify(nativeState.document), before);
+      }
+      assert.deepStrictEqual(errors, [], `${mode}: no browser exceptions`);
+    } finally { await context.close(); }
   }
 }
 
@@ -6712,7 +6919,8 @@ async function assertTimerEntityValidation(page) {
 
 async function runCase(browser, testCase) {
   const context = await browser.newContext({ viewport: testCase.viewport });
-  await installRoutes(context, testCase.slug);
+  const expectedMissingEntityUrls = new Set();
+  await installRoutes(context, testCase.slug, { expectedMissingEntityUrls });
   const page = await context.newPage();
   const errors = [];
   const posts = [];
@@ -6720,6 +6928,9 @@ async function runCase(browser, testCase) {
 
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
+    if (message.type() === "error" &&
+        message.text() === "Failed to load resource: the server responded with a status of 404 (Not Found)" &&
+        expectedMissingEntityUrls.has(message.location().url)) return;
     if (message.type() === "error" || message.type() === "warning")
       errors.push(`[${message.type()}] ${message.text()}`);
   });
@@ -7632,7 +7843,7 @@ async function assertWeatherWidthScaling(browser) {
   const page = await browser.newPage();
   try {
     await page.setContent('<style>' + createWebStyles(false) + '</style><div id="weather" class="sp-btn sp-weather-daily-card" style="position:relative;width:120px;height:120px;--btn-label:16px;--btn-icon:32px;--btn-pad:8px;--r:8px"><span class="sp-weather-days">' +
-      Array.from({ length: 8 }, (_, i) => '<span class="sp-weather-day"><span class="mdi">☀</span><span>' + (i ? 'Tue' : 'Today') + '</span><span class="sp-weather-temperature-high">18°/2°</span></span>').join('') + '</span></div>');
+      Array.from({ length: 8 }, (_, i) => '<span class="sp-weather-day"><span class="mdi">☀</span><span>' + (i ? 'Tue' : 'Today') + '</span><span class="sp-weather-temperature-high sp-card-sublabel">18°/2°</span></span>').join('') + '</span></div>');
     const firstDayRows = await page.locator('.sp-weather-day').first().evaluate(day => Array.from(day.children).map(child => child.textContent));
     assert.deepStrictEqual(firstDayRows, ['☀', 'Today', '18°/2°'], 'Daily preview matches the device order and omits a separate low temperature row.');
     await page.addScriptTag({content:layoutScript});
@@ -7706,7 +7917,7 @@ async function assertWeatherWidthScaling(browser) {
     await page.setContent('<style>@font-face{font-family:Roboto;src:url(data:font/woff2;base64,' + roboto + ')}' + createWebStyles(false) + '</style>' +
       '<div class="sp-screen" style="' + Object.entries(vars).map(([key, value]) => key + ':' + value).join(';') + '"><div class="sp-main">' +
       '<div id="weather" class="sp-btn sp-weather-daily-card" style="grid-column:span 3"><span class="sp-weather-days">' +
-      ['Today','Tue','Wed','Thu','Fri','Sat','Sun','Mon'].map(day => '<span class="sp-weather-day"><span class="mdi">☀</span><span>' + day + '</span><span class="sp-weather-temperature-high">18°/2°</span></span>').join('') + '</span></div></div></div>');
+      ['Today','Tue','Wed','Thu','Fri','Sat','Sun','Mon'].map(day => '<span class="sp-weather-day"><span class="mdi">☀</span><span>' + day + '</span><span class="sp-weather-temperature-high sp-card-sublabel">18°/2°</span></span>').join('') + '</span></div></div></div>');
     await page.evaluate(() => document.fonts.ready);
     await page.addScriptTag({content:layoutScript});
     await page.evaluate(() => {
@@ -8299,10 +8510,921 @@ async function assertWeatherReadingEditors(browser) {
   }
 }
 
+async function assertSensorThresholdColours(browser) {
+  const slug = "esp32-p4-86";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] = "sensor.room_humidity;Humidity;Auto;Auto;sensor.room_humidity;%;sensor;;active_color";
+  const context = await browser.newContext({ viewport: { width: 1000, height: 900 } });
+  try {
+    await installRoutes(context, slug, { nativeState });
+    const page = await context.newPage();
+    await installFakeEventSource(page);
+    await page.goto(`http://espcontrol.test/${slug}?events=1`);
+    const openColours = async () => {
+      await page.waitForSelector("#sp-app");
+      await seedNativeDocument(page, nativeState);
+      await page.locator('.sp-main [data-slot="1"]').click();
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
+      await coloursPanel.click();
+    };
+    const coloursPanel = page.getByRole("button", { name: "Colours", exact: true });
+    const staticTab = page.getByRole("tab", { name: "Static", exact: true });
+    const conditional = page.getByRole("tab", { name: "Conditional", exact: true });
+    const staticPicker = page.getByRole("group", { name: "Card colour presets", exact: true });
+    const lower = page.getByLabel("Lower threshold", { exact: true });
+    const upper = page.getByLabel("Upper threshold", { exact: true });
+    const below = page.getByRole("group", { name: "Below lower threshold", exact: true });
+    const within = page.getByRole("group", { name: "Within range (inclusive)", exact: true });
+    const above = page.getByRole("group", { name: "Above upper threshold", exact: true });
+    const thresholdTest = page.getByRole("button", { name: "Test your conditions", exact: true });
+    const thresholdSample = page.getByLabel("Preview a value", { exact: true });
+    const result = page.locator(".sp-color-rule-result:visible");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    const assertStackedLayout = async () => {
+      let previous = await lower.boundingBox();
+      for (const control of [upper, below, within, above]) {
+        const bounds = await control.boundingBox();
+        assert(previous && bounds && Math.abs(previous.x - bounds.x) < 1 &&
+          bounds.y >= previous.y + previous.height,
+          "Both threshold inputs appear above the three colour pickers");
+        previous = bounds;
+      }
+    };
+    await openColours();
+    assert.strictEqual(await staticTab.getAttribute("aria-selected"), "true");
+    assert(await staticPicker.isVisible() && !(await lower.isVisible()), "Static shows only the card colours");
+    await staticPicker.getByRole("button", { name: "Set colour to purple", exact: true }).click();
+    await staticTab.press("ArrowRight");
+    assert.strictEqual(await conditional.getAttribute("aria-selected"), "true");
+    assert(await conditional.evaluate(tab => tab === document.activeElement));
+    assert(!(await staticPicker.isVisible()), "Conditional hides the static picker");
+    await assertStackedLayout();
+    await lower.fill("70");
+    await upper.fill("65.5");
+    await save.click();
+    assert.strictEqual(await upper.getAttribute("aria-invalid"), "true");
+    assert(!nativeState.document.buttons[1].includes("threshold_colors"));
+    await lower.fill("35");
+    assert.strictEqual(await upper.getAttribute("aria-invalid"), null);
+    for (const picker of [below, within, above]) {
+      assert.strictEqual(await picker.getByRole("button", { pressed: true }).count(), 0);
+      assert.strictEqual(await picker.locator(".sp-card-color-custom").getAttribute("data-selected"), "false");
+    }
+    await coloursPanel.click();
+    await save.click();
+    assert.strictEqual(await coloursPanel.getAttribute("aria-expanded"), "true");
+    assert.strictEqual(await below.getAttribute("aria-invalid"), "true");
+    assert(await below.evaluate(group => group === document.activeElement));
+    assert(!nativeState.document.buttons[1].includes("threshold_colors"));
+    await below.getByRole("button", { name: "Set colour to red", exact: true }).click();
+    await within.getByLabel("Choose custom colour").fill("#123abc");
+    await above.getByRole("button", { name: "Set colour to blue", exact: true }).click();
+    assert.strictEqual(await below.getAttribute("aria-invalid"), null);
+    await save.click();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[1].includes(
+      "threshold_colors=35/65.5/EA3323/123ABC/3C64DE"), "Numeric Sensor thresholds saved");
+    await page.reload();
+    await openColours();
+    assert.strictEqual(await conditional.getAttribute("aria-selected"), "true");
+    assert.strictEqual(await lower.inputValue(), "35");
+    assert.strictEqual(await upper.inputValue(), "65.5");
+    assert(await below.getByRole("button", { name: "Set colour to red", pressed: true }).isVisible());
+    assert.strictEqual(await within.getByLabel("Choose custom colour").inputValue(), "#123abc");
+    assert.strictEqual(await within.locator(".sp-card-color-custom").getAttribute("data-selected"), "true");
+    assert(await above.getByRole("button", { name: "Set colour to blue", pressed: true }).isVisible());
+    await page.setViewportSize({ width: 320, height: 700 });
+    await assertStackedLayout();
+    assert.strictEqual(await thresholdTest.getAttribute("aria-expanded"), "false");
+    assert(!(await thresholdSample.isVisible()), "Threshold test starts collapsed");
+    await thresholdTest.click();
+    const testCard = page.locator(".sp-color-rule-preview:visible");
+    const gridCard = page.locator('.sp-main [data-slot="1"]');
+    const proportions = card => card.evaluate(tile => {
+      const width = tile.getBoundingClientRect().width;
+      const style = getComputedStyle(tile);
+      return {
+        radius: parseFloat(style.borderTopLeftRadius) / width,
+        padding: parseFloat(style.paddingLeft) / width,
+        value: parseFloat(getComputedStyle(tile.querySelector(".sp-sensor-value")).fontSize) / width,
+        label: parseFloat(getComputedStyle(tile.querySelector(".sp-btn-label")).fontSize) / width,
+      };
+    });
+    const assertCardScale = async () => {
+      const preview = await proportions(testCard);
+      const grid = await proportions(gridCard);
+      for (const key of ["radius", "padding", "value", "label"]) {
+        assert(Math.abs(preview[key] - grid[key]) < 0.01,
+          "Test card " + key + " matches the grid card proportion");
+      }
+      const bounds = await testCard.boundingBox();
+      assert(Math.abs(bounds.width - bounds.height) < 1, "Test card is square");
+    };
+    await assertCardScale();
+    for (const [sample, label, hex, rgb] of [
+      ["34.9", "Below lower threshold", "EA3323", "rgb(234, 51, 35)"],
+      ["35", "Within range (inclusive)", "123ABC", "rgb(18, 58, 188)"],
+      ["65.5", "Within range (inclusive)", "123ABC", "rgb(18, 58, 188)"],
+      ["65.6", "Above upper threshold", "3C64DE", "rgb(60, 100, 222)"],
+    ]) {
+      await thresholdSample.fill(sample);
+      assert.strictEqual(await result.textContent(), label + " · #" + hex);
+      assert.strictEqual(await testCard.evaluate(card => card.style.backgroundColor), rgb);
+    }
+    await upper.fill("70");
+    assert.strictEqual(await result.textContent(), "Within range (inclusive) · #123ABC", "Preview uses unsaved threshold changes");
+    await upper.fill("65.5");
+    assert(nativeState.document.buttons[1].includes("threshold_colors=35/65.5/EA3323/123ABC/3C64DE"));
+    await page.setViewportSize({ width: 1000, height: 900 });
+    await assertCardScale();
+    const mode = page.getByLabel("Colour mode");
+    await mode.selectOption("rules");
+    await page.getByLabel("Preview a value or state").fill("35");
+    assert.strictEqual(await result.textContent(), "Rule 2 · #123ABC");
+    await mode.selectOption("thresholds");
+    await staticTab.click();
+    assert(await staticPicker.getByRole("button", { name: "Set colour to purple", pressed: true }).isVisible());
+    assert(!(await lower.isVisible()), "Static hides the threshold inputs");
+    await conditional.click();
+    assert.strictEqual(await lower.inputValue(), "35", "Changing tabs keeps the in-progress thresholds");
+    await staticTab.click();
+    await save.click();
+    await waitForNativeState(nativeState, () => !nativeState.document.buttons[1].includes("threshold_colors"),
+      "Numeric Sensor thresholds cleared");
+    assert(nativeState.document.buttons[1].includes("active_color"));
+    assert(nativeState.document.buttons[1].includes("card_off_color=8F28AB"));
+    await openColours();
+    await page.getByRole("button", { name: "Card Settings", exact: true }).click();
+    await page.locator("#sp-inp-sensor-type").selectOption("time");
+    assert(!(await conditional.isVisible()) && await staticPicker.isVisible(), "Time Sensors expose static colours only");
+    console.log("Numeric Sensor threshold validation, save, reload, and clearing passed on the 4-inch P4 profile.");
+  } finally {
+    await context.close();
+  }
+}
+
+async function assertAdvancedSensorColours(browser) {
+  const slug = "esp32-p4-86";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] = "sensor.charge;Battery;Auto;Auto;sensor.charge;%;sensor";
+  nativeState.document.buttons[2] = ";Dryer;Auto;Auto;sensor.dryer;;sensor;text";
+  const context = await browser.newContext({ viewport: { width: 1000, height: 900 } });
+  try {
+    await installRoutes(context, slug, { nativeState });
+    const page = await context.newPage();
+    await installFakeEventSource(page);
+    await page.goto(`http://espcontrol.test/${slug}?events=1`);
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    const open = async slot => {
+      await page.locator(`.sp-main [data-slot="${slot}"]`).click();
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
+      await page.getByRole("button", { name: "Colours", exact: true }).click();
+    };
+    const conditionRow = i => page.getByRole("group", { name: "Rule " + i, exact: true });
+    const sample = page.getByLabel("Preview a value or state");
+    const result = page.locator(".sp-color-rule-result:visible");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    const conditional = page.getByRole("tab", { name: "Conditional", exact: true });
+    async function addRule(index, condition, value, color) {
+      await page.getByRole("button", { name: "Add rule", exact: true }).click();
+      const rule = conditionRow(index);
+      await rule.getByLabel("Condition", { exact: true }).selectOption(condition);
+      if (value) await rule.getByLabel("Value", { exact: true }).fill(value);
+      if (color) {
+        await rule.getByRole("button", { name: "Colour", exact: true }).click();
+        await rule.getByRole("button", { name: "Set colour to " + color, exact: true }).click();
+      }
+    }
+    await open(1);
+    await conditional.click();
+    await page.getByLabel("Colour mode").selectOption("rules");
+    await save.click();
+    assert(!(nativeState.document.buttons[1].includes("color_rules")));
+    await page.getByLabel("Colour entity (optional)").fill("sensor.flow");
+    await addRule(1, "lt", "-1000", "red");
+    await addRule(2, "lt", "0", "yellow");
+    await addRule(3, "gt", "0", "green");
+    await sample.fill("-1100");
+    assert.strictEqual(await result.textContent(), "Rule 1 · #EA3323");
+    await conditionRow(1).getByRole("button", { name: "Move down rule 1" }).click();
+    assert.strictEqual(await result.textContent(), "Rule 1 · #EED146");
+    await conditionRow(2).getByRole("button", { name: "Move up rule 2" }).click();
+    await sample.fill("0");
+    assert.strictEqual(await result.textContent(), "Normal card colour");
+    await save.click();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[1].includes(
+      "color_rules=1/sensor.flow/lt/-1000/EA3323/lt/0/EED146/gt/0/64AD54"), "Battery colour rules saved in order");
+    await page.reload();
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    await open(1);
+    assert.strictEqual(await page.getByLabel("Colour entity (optional)").inputValue(), "sensor.flow");
+    await sample.fill("1");
+    assert.strictEqual(await result.textContent(), "Rule 3 · #64AD54");
+    await page.locator(".sp-settings-close").click();
+
+    await open(2);
+    await conditional.click();
+    await addRule(1, "eq", "running/warm", "green");
+    await addRule(2, "eq", "unknown", "yellow");
+    await addRule(3, "na", "", "red");
+    await addRule(4, "rgb", "", "");
+    await sample.fill("running/warm");
+    assert.strictEqual(await result.textContent(), "Rule 1 · #64AD54");
+    await sample.fill("unknown");
+    assert.strictEqual(await result.textContent(), "Rule 2 · #EED146");
+    await sample.fill("unavailable");
+    assert.strictEqual(await result.textContent(), "Rule 3 · #EA3323");
+    await sample.fill("#0012AB");
+    assert.strictEqual(await result.textContent(), "Rule 4 · #0012AB");
+    await save.click();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[2].includes(
+      "color_rules=1//eq/running%252Fwarm/64AD54/eq/unknown/EED146/na/EA3323/rgb"), "Dryer status and reported colour rules saved");
+    console.log("Advanced sensor colours passed for separate numeric, text, unavailable and reported colour states.");
+  } finally {
+    await context.close();
+  }
+}
+
+async function assertExtendedSensorColours(browser) {
+  const slug = "esp32-p4-86";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] =
+    ";Sensor;Auto;Auto;sensor.sample;;sensor;time;color_rules=2//theme/num/60/EA3323/ci/Straße/64AD54,card_off_color=8F28AB";
+  const context = await browser.newContext({ viewport: { width: 390, height: 860 } });
+  try {
+    await installRoutes(context, slug, { nativeState, extendedSensorColours: true });
+    const page = await context.newPage();
+    await installFakeEventSource(page);
+    await page.goto("http://espcontrol.test/" + slug + "?events=1");
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    const tile = page.locator('.sp-main [data-slot="1"]');
+    await tile.click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.getByRole("button", { name: "Colours", exact: true }).click();
+    const conditional = page.getByRole("tab", { name: "Conditional", exact: true });
+    const fallback = page.getByLabel("Default colour", { exact: true });
+    const sample = page.getByLabel("Preview a value or state");
+    const result = page.locator(".sp-color-rule-result:visible");
+    assert.strictEqual(await conditional.getAttribute("aria-selected"), "true");
+    assert.strictEqual(await fallback.inputValue(), "theme");
+    assert(!(await sample.isVisible()), "test panel starts closed");
+    await page.getByRole("button", { name: "Test your conditions", exact: true }).click();
+    await sample.fill("6e1");
+    assert.strictEqual(await result.textContent(), "Rule 1 · #EA3323");
+    await sample.fill("\u00a0STRASSE\u00a0");
+    assert.strictEqual(await result.textContent(), "Rule 2 · #64AD54");
+    await sample.fill("unknown");
+    assert.strictEqual(await result.textContent(), "Theme default");
+    await fallback.selectOption("custom");
+    assert.strictEqual(await result.textContent(), "Default colour · #FFFFFF");
+    assert.strictEqual(await page.locator(".sp-color-rule-preview:visible").evaluate(card => card.style.backgroundColor),
+      "rgb(255, 255, 255)");
+    await page.locator("#sp-inp-sensor-type").selectOption("icon");
+    assert.strictEqual(await fallback.inputValue(), "custom");
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    await save.click();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[1].includes(
+      "sensor;icon;color_rules=2//FFFFFF/num/60/EA3323/ci/Straße/64AD54"), "Icon saves the Time card's original rules");
+    assert.strictEqual(await tile.evaluate(card => card.style.backgroundColor), "rgb(255, 255, 255)");
+    await tile.click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.getByRole("button", { name: "Colours", exact: true }).click();
+    await page.getByRole("button", { name: "Reset colours to defaults", exact: true }).click();
+    await save.click();
+    await waitForNativeState(nativeState, () => !/color_rules|card_off_color/.test(nativeState.document.buttons[1]),
+      "Reset clears rules, fallback and static colour");
+    console.log("Extended sensor colours passed for Time and Icon, exact and Unicode states, fallbacks and reset.");
+  } finally {
+    await context.close();
+  }
+}
+
+async function assertFlightsPreviewLayout(browser) {
+  const slug = "guition-esp32-p4-jc8012p4a1-v3";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] = "sensor.espcontrol_flights;;Travel;Auto;;;flights;;units=imperial";
+  const longTitle = "FlightRadar24 Entered the monitored area this afternoon";
+  nativeState.document.buttons[2] = `sensor.espcontrol_flights_entered;${longTitle};Travel;Auto;;;flights;;area=entered`;
+  nativeState.document.buttons[4] = "sensor.espcontrol_flights_exited;;Travel;Auto;;;flights;;area=exited";
+  nativeState.document.buttons[5] = "weather.home;;Auto;Auto;;;weather;today";
+  nativeState.document.subpages[3] = `~B,1|FL,sensor.espcontrol_flights_exited,${longTitle},Travel,Auto,,,,area%3Dexited`;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+
+  async function checkTile(page, slot, iconClass, sensorLabel) {
+    const card = page.locator('.sp-main [data-slot="' + slot + '"].sp-flights-card');
+    await card.waitFor();
+    assert.strictEqual(await card.locator(".sp-flights-count").textContent(), "3");
+    assert.strictEqual(await card.locator(".sp-flights-sublabel").textContent(), sensorLabel);
+    const icon = card.locator(".mdi-" + iconClass);
+    assert.strictEqual(await icon.count(), 1);
+    assert.strictEqual(await card.locator(".sp-type-badge,.sp-sensor-preview").count(), 0);
+    const layout = await card.evaluate((node, iconClass) => {
+      const boundary = node.getBoundingClientRect();
+      const icon = node.querySelector(".mdi-" + iconClass).getBoundingClientRect();
+      const count = node.querySelector(".sp-flights-count");
+      const sublabel = node.querySelector(".sp-flights-sublabel");
+      const titleRect = count.getBoundingClientRect();
+      const sublabelRect = sublabel.getBoundingClientRect();
+      const style = getComputedStyle(node);
+      return {
+        iconTop: icon.top - boundary.top,
+        iconLeft: icon.left - boundary.left,
+        titleLeft: titleRect.left - boundary.left,
+        sublabelLeft: sublabelRect.left - boundary.left,
+        sublabelBottom: boundary.bottom - sublabelRect.bottom,
+        paddingTop: parseFloat(style.paddingTop),
+        paddingLeft: parseFloat(style.paddingLeft),
+        paddingBottom: parseFloat(style.paddingBottom),
+        ordered: icon.bottom < titleRect.top && titleRect.bottom <= sublabelRect.top,
+        fontSize: getComputedStyle(count).fontSize,
+        sublabelSize: getComputedStyle(sublabel).fontSize,
+        sublabelLines: Math.round(sublabelRect.height / parseFloat(getComputedStyle(sublabel).lineHeight)),
+        sublabelOpacity: getComputedStyle(sublabel).opacity,
+        background: style.backgroundColor,
+      };
+    }, iconClass);
+    const aligned = (offset, padding) => Math.abs(offset - padding) <= 1;
+    assert(layout.ordered, "Flights icon, count and sensor name appear in order");
+    for (const offset of [layout.iconLeft, layout.titleLeft, layout.sublabelLeft]) {
+      assert(aligned(offset, layout.paddingLeft), "Flights elements align to the left inset");
+    }
+    assert(aligned(layout.iconTop, layout.paddingTop), "Flights icon aligns to the top inset");
+    assert(aligned(layout.sublabelBottom, layout.paddingBottom), "Flights sensor name aligns to the bottom inset");
+    return layout;
+  }
+
+  try {
+    await installRoutes(context, slug, { nativeState });
+    const page = await context.newPage();
+    await installFakeEventSource(page);
+    await page.goto("http://espcontrol.test/" + slug + "?events=1");
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    await waitForNativeState(nativeState, () => !nativeState.document.buttons[1].includes("units"), "Legacy Flights units removed");
+    const initialWrites = nativeState.puts.length;
+    const current = await checkTile(page, 1, "material-symbol-travel", "Current in area");
+    const entered = await checkTile(page, 2, "material-symbol-connecting-airports", longTitle);
+    assert.strictEqual(current.sublabelLines, 1);
+    assert.strictEqual(entered.sublabelLines, 2);
+    await checkTile(page, 4, "material-symbol-airplanemode-inactive", "Exited area");
+    const weather = await page.locator('.sp-main [data-slot="5"] .sp-weather-day').evaluate(day => {
+      const value = getComputedStyle(day.querySelector(".sp-weather-temperature-high"));
+      return {
+        label: getComputedStyle(day).fontSize,
+        value: value.fontSize,
+        opacity: value.opacity,
+        background: getComputedStyle(day.closest(".sp-btn")).backgroundColor,
+      };
+    });
+    assert.strictEqual(current.fontSize, weather.label);
+    assert.strictEqual(current.sublabelSize, weather.value);
+    assert.strictEqual(current.sublabelOpacity, weather.opacity);
+    assert.strictEqual(current.background, weather.background, "Flights uses the sensor background");
+    await page.locator('.sp-main [data-slot="3"] .sp-subpage-badge').click();
+    const exitedSubpage = await checkTile(page, 1, "material-symbol-airplanemode-inactive", longTitle);
+    assert.strictEqual(exitedSubpage.sublabelLines, 2);
+    assert.strictEqual(nativeState.puts.length, initialWrites, "Previewing Flights leaves the saved layout alone");
+    await page.locator(".sp-main .sp-back-btn .sp-back-hit").click();
+    await page.locator('.sp-main [data-slot="1"]').click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.getByRole("button", { name: "Custom Colours", exact: true }).click();
+    assert(await page.getByRole("group", { name: "Card colour presets", exact: true }).isVisible());
+    assert.strictEqual(await page.getByRole("group", { name: "Active state colour", exact: true }).count(), 0);
+    await page.locator('select[id$="flights-area"]').selectOption("exited");
+    await checkTile(page, 1, "material-symbol-airplanemode-inactive", "Exited area");
+    const title = page.locator('.sp-settings-modal input[id$="label"]');
+    if (!(await title.isVisible())) {
+      await page.getByRole("button", { name: "Card Settings", exact: true }).click();
+    }
+    assert.strictEqual(await page.getByText("Units", { exact: true }).count(), 0);
+    await title.fill("Departures from home");
+    const iconInput = page.locator('.sp-settings-modal input[id$="-icon"]');
+    async function selectIcon(name) {
+      if (!(await iconInput.isVisible())) {
+        await page.getByRole("button", { name: "Card Settings", exact: true }).click();
+      }
+      await iconInput.fill(name);
+      await page.locator(".sp-icon-dropdown .sp-icon-option-label").getByText(name, { exact: true }).click();
+    }
+    assert.strictEqual(await iconInput.inputValue(), "Auto");
+    await selectIcon("Home");
+    await checkTile(page, 1, "home", "Departures from home");
+    await page.locator('select[id$="flights-area"]').selectOption("entered");
+    await checkTile(page, 1, "home", "Departures from home");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[1].includes("area") &&
+      panelConfigLabel(nativeState.document, 1) === "Departures from home", "Flights area and title saved");
+    assert(!nativeState.document.buttons[1].includes("units"));
+    await page.reload();
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    await checkTile(page, 1, "home", "Departures from home");
+    assert(nativeState.document.buttons[1].includes("icon_source"), "The selected Flights icon is saved");
+    await page.locator('.sp-main [data-slot="1"]').click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await selectIcon("Auto");
+    await checkTile(page, 1, "material-symbol-connecting-airports", "Departures from home");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await waitForNativeState(nativeState, () => !nativeState.document.buttons[1].includes("icon_source"), "Flights icon reset to Auto");
+    await page.locator(".sp-main .sp-empty-cell").first().click();
+    await page.getByRole("button", { name: "Flights card type", exact: true }).click();
+    async function checkDraftTitle(expected) {
+      if (!(await title.isVisible())) {
+        await page.getByRole("button", { name: "Card Settings", exact: true }).click();
+      }
+      assert.strictEqual(await title.inputValue(), expected);
+    }
+    await checkDraftTitle("Current in area");
+    const area = page.locator('select[id$="flights-area"]');
+    await area.selectOption("entered");
+    await checkDraftTitle("Entered area");
+    assert.strictEqual(await page.locator('.sp-settings-modal input[id$="entity"]').inputValue(),
+      "sensor.flightradar24_entered_area");
+    await area.selectOption("exited");
+    await checkDraftTitle("Exited area");
+    await title.fill("My flight sensor");
+    await area.selectOption("current");
+    await checkDraftTitle("My flight sensor");
+    await title.fill("");
+    await area.selectOption("entered");
+    await checkDraftTitle("");
+    await page.locator(".sp-settings-close").click();
+    await page.evaluate(() => window.__seedEspState([
+      { id: "select-screen__language", state: "fr", value: "fr" },
+    ]));
+    await checkTile(page, 4, "material-symbol-airplanemode-inactive", "Sortis de la zone");
+    await page.locator('.sp-main [data-slot="4"]').click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await checkDraftTitle("Sortis de la zone");
+    assert.strictEqual(await area.locator("option:checked").textContent(), "Exited area");
+    await area.selectOption("entered");
+    await checkDraftTitle("Entrés dans la zone");
+    await title.fill("");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await waitForNativeState(nativeState, () => nativeState.document.buttons[4].includes("title_source"), "Flights sensor title saved");
+    await page.reload();
+    await page.waitForSelector("#sp-app");
+    await seedNativeDocument(page, nativeState);
+    await checkTile(page, 4, "material-symbol-connecting-airports", "Espcontrol flights entered");
+    console.log("Flights previews match Weather, use custom titles, and retain the title and view after save and reload.");
+  } finally {
+    await context.close();
+  }
+}
+
+async function assertNestedPageEditor(browser, testCase) {
+  const { slug } = testCase;
+  const nativeState = { ...nativeConfigState(slug), documentVersions: [1,2], readDepth: 2, writeDepth: 2, durableVersion: 2,
+    document: { deviceProfile: slug, buttons: {1:";Root;;;;;subpage"},
+      subpages: {1:"~B,1|G,,Child",33:"~B=Parent%20Page:ABCDEF,1|,light.leaf,Leaf"}, settings:{button_order:"1",future:"opaque 🌡️"} } };
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  await installRoutes(context, slug, { nativeState });
+  const page = await context.newPage(); await installFakeEventSource(page);
+  try {
+    await page.goto(`http://espcontrol.test/${slug}?events=1`, { waitUntil:"domcontentloaded" });
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Root"));
+    await page.evaluate(events => window.__seedEspState(events), seededEvents());
+    assert((await page.locator('.sp-main [data-slot="1"]').textContent()).includes("Root"), "legacy SSE cannot overwrite the authoritative nested root");
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Root");
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Child");
+    assert((await page.locator('.sp-main').textContent()).includes("Leaf"));
+    // A second browser changes only a nested page. No compatibility text
+    // entity changes, so the generation event must refresh the whole graph.
+    nativeState.document.subpages[33] = "~B=Parent%20Page:ABCDEF,1|,light.leaf,Remote leaf";
+    nativeState.generation += 1;
+    const notifyConfiguration = () => page.evaluate(() => window.__eventSources.at(-1).dispatch("panel-config", {data:'{"generation":1}'}));
+    await notifyConfiguration();
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Remote leaf"));
+    const name = page.getByRole("textbox", {name:"Card name",exact:true});
+    await page.locator('.sp-main [data-slot="1"] .sp-editable-title').click();
+    await name.fill("Local draft");
+    nativeState.document.subpages[33] = "~B=Parent%20Page:ABCDEF,1|,light.leaf,Latest remote leaf";
+    nativeState.generation += 1;
+    const readWhileFocused = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/config" && response.request().method() === "GET" && response.status() === 200);
+    await notifyConfiguration(); await readWhileFocused;
+    assert.strictEqual(await name.inputValue(),"Local draft","external notification preserves the focused title draft");
+    await name.press("Escape");
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Latest remote leaf"));
+    assert.strictEqual(nativeState.puts.length,0,"cancelled draft refreshes without a write");
+    nativeState.document.subpages[33] = "~B=Parent%20Page:ABCDEF,1|,light.leaf,Leaf";
+    nativeState.generation += 1; await notifyConfiguration();
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"] .sp-editable-title')?.textContent === "Leaf");
+    await page.locator('.sp-back-btn .sp-back-hit').click();
+    await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Root");
+    await page.locator('.sp-main .sp-empty-cell').first().click();
+    await page.getByRole("button", {name:"Subpage card type",exact:true}).click();
+    if (!await page.getByLabel("Label", {exact:true}).isVisible())
+      await page.getByRole("button", {name:"Card Settings",exact:true}).click();
+    await page.getByLabel("Label", {exact:true}).fill("Created");
+    await page.getByRole("button", {name:"Save",exact:true}).click();
+    await page.waitForSelector('.sp-settings-overlay.sp-visible', {state:"detached"});
+    assert(nativeState.puts.length === 1 && Object.hasOwn(nativeState.document.subpages,34), "creating a child folder persists its explicit empty nested target");
+    await page.locator('.sp-main [data-slot="2"] .sp-subpage-badge').click();
+    await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Created");
+    await page.locator('.sp-main .sp-empty-cell').first().click();
+    assert.strictEqual(await page.getByRole("button", {name:"Subpage card type",exact:true}).count(),0,"third-level creation is not offered");
+    await page.getByRole("button",{name:"Switch card type",exact:true}).click();
+    if (!await page.getByLabel("Entity", {exact:true}).isVisible())
+      await page.getByRole("button", {name:"Card Settings",exact:true}).click();
+    await page.getByLabel("Entity",{exact:true}).fill("light.deep");
+    if (!await page.getByLabel("Label", {exact:true}).isVisible())
+      await page.getByRole("button", {name:"Card Settings",exact:true}).click();
+    await page.getByLabel("Label",{exact:true}).fill("Deep");
+    const beforeRejectedSave = JSON.stringify(nativeState.document);
+    nativeState.rejectNextStatus = 422;
+    await page.getByRole("button", {name:"Save",exact:true}).click();
+    await page.waitForFunction(() => document.querySelector('.sp-banner.sp-error')?.textContent.includes("Nested pages cannot be saved"));
+    assert(await page.locator('.sp-settings-overlay.sp-visible').isVisible(),"a rejected nested save keeps the draft open");
+    assert.strictEqual(JSON.stringify(nativeState.document),beforeRejectedSave,"a rejected nested save preserves every page and setting");
+    await page.getByRole("button", {name:"Save",exact:true}).click();
+    await page.waitForSelector('.sp-settings-overlay.sp-visible',{state:"detached"});
+    assert(nativeState.document.subpages[34].includes("light.deep"),"nested cards save through the graph path");
+    assert.strictEqual(nativeState.document.subpages[33],"~B=Parent%20Page:ABCDEF,1|,light.leaf,Leaf","sibling raw fields and custom Back appearance are retained exactly");
+    assert.strictEqual(nativeState.document.settings.future,"opaque 🌡️","unknown settings survive nested editing");
+    await page.reload({waitUntil:"domcontentloaded"});
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Root"));
+    await page.evaluate(events => window.__seedEspState(events),seededEvents());
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.locator('.sp-main [data-slot="2"] .sp-subpage-badge').click();
+    await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Created");
+    assert((await page.locator('.sp-main').textContent()).includes("Deep"),"nested cards survive reload");
+    fs.mkdirSync(FAILURE_DIR,{recursive:true});await page.screenshot({path:path.join(FAILURE_DIR,`nested-${slug}.png`)});
+    await page.locator('.sp-back-btn .sp-back-hit').click();
+    await page.waitForFunction(() => document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Root");
+    const contextAction = async (slot, action) => {
+      await page.locator(`.sp-main [data-slot="${slot}"]`).click({button:"right"});
+      await page.locator(".sp-ctx-menu").getByText(action,{exact:true}).click();
+    };
+    const beforeTransfer = JSON.stringify(nativeState.document), putsBeforeTransfer = nativeState.puts.length;
+    nativeState.rejectNextStatus = 422;
+    await contextAction(1,"Duplicate");
+    await page.waitForFunction(() => document.querySelector('.sp-banner.sp-error')?.textContent.includes("No transfer was applied"));
+    assert.strictEqual(JSON.stringify(nativeState.document),beforeTransfer,"rejected folder transfer changes neither server data nor the editor");
+    assert.strictEqual(await page.locator('.sp-main [data-slot="3"]').count(),0);
+    await contextAction(1,"Duplicate");
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="3"]')?.textContent.includes("Child"));
+    assert.strictEqual(nativeState.puts.length,putsBeforeTransfer+1,"retry duplicates the entire folder with one successful native PUT");
+    assert.strictEqual(nativeState.document.subpages[35],nativeState.document.subpages[33],"duplicate remaps the complete saved child page");
+    await contextAction(3,"Delete");
+    await waitForNativeState(nativeState,()=>!Object.hasOwn(nativeState.document.subpages,35),"whole duplicate subtree deleted");
+    await page.waitForSelector('.sp-main [data-slot="3"]',{state:"detached"});
+    const beforeCut = nativeState.puts.length, movedRaw = nativeState.document.subpages[33];
+    await contextAction(1,"Cut");
+    await page.waitForFunction(() => document.querySelector('.sp-main')?.getAttribute('aria-disabled') === "false");
+    await page.locator('.sp-back-btn .sp-back-hit').click();
+    await page.waitForFunction(() => !document.querySelector('.sp-clockbar-subpage-title'));
+    await page.locator('.sp-main .sp-empty-cell').first().click({button:"right"});
+    await page.locator(".sp-ctx-menu").getByText("Paste",{exact:true}).click();
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="2"]')?.textContent.includes("Child"));
+    assert.strictEqual(nativeState.puts.length,beforeCut+1,"cut defers source deletion until one atomic move PUT");
+    assert.strictEqual(nativeState.document.subpages[2],movedRaw,"move preserves exact raw page fields");
+    assert(!Object.hasOwn(nativeState.document.subpages,33),"move removes the previous owner path");
+    assert(nativeState.document.subpages[34].includes("light.deep"),"move leaves unrelated descendants intact");
+    await page.evaluate(() => {
+      window.__nestedCopyOriginalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText: async value => { window.__nestedCopiedCode = value; },
+      } });
+    });
+    let code;
+    try {
+      await contextAction(1,"Copy Code");
+      await page.waitForFunction(() => typeof window.__nestedCopiedCode === "string");
+      code = JSON.parse(await page.evaluate(() => window.__nestedCopiedCode));
+    } finally {
+      await page.evaluate(() => {
+        const original = window.__nestedCopyOriginalClipboard;
+        if (original) Object.defineProperty(navigator, "clipboard", original);
+        else delete navigator.clipboard;
+        delete window.__nestedCopyOriginalClipboard;
+        delete window.__nestedCopiedCode;
+      });
+    }
+    assert.strictEqual(code.version,2,"nested folder codes require a newer reader");
+    assert.strictEqual(code.cards[0].page_tree.children[2],nativeState.document.subpages[34],"transfer code preserves all descendant page data");
+    const beforeCodePaste=nativeState.puts.length;
+    await page.locator('.sp-main .sp-empty-cell').first().click({button:"right"});
+    await page.locator(".sp-ctx-menu").getByText("Paste Code",{exact:true}).click();
+    const pasteDialog=page.getByRole("dialog",{name:"Paste Code",exact:true});
+    await pasteDialog.getByRole("textbox").fill(JSON.stringify({...code,version:3}));
+    await pasteDialog.getByRole("button",{name:"Paste",exact:true}).click();
+    await pasteDialog.locator(".sp-transfer-error").filter({hasText:"newer version"}).waitFor();
+    assert.strictEqual(nativeState.puts.length,beforeCodePaste,"unsupported transfer versions do not write");
+    await pasteDialog.getByRole("textbox").fill(JSON.stringify(code));
+    await pasteDialog.getByRole("button",{name:"Paste",exact:true}).click();
+    await pasteDialog.waitFor({state:"detached"});
+    assert.strictEqual(nativeState.puts.length,beforeCodePaste+1,"code import commits the whole tree once");
+    assert.strictEqual(nativeState.document.subpages[98],code.cards[0].page_tree.children[2],"code import remaps retained descendant slots without flattening");
+    nativeState.document.buttons[1]=";Reconnected Root;;;;;subpage";
+    await page.evaluate(() => {const source=window.__eventSources.at(-1);source.dispatch("error",{});source.dispatch("open",{});});
+    await page.waitForFunction(() => document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Reconnected Root"));
+    console.log(`${slug}: nested graph load, creation/reload, parent Back, atomic copy/move/delete with rejected-save retry, versioned code round-trip and reconnect passed`);
+  } catch(error) {
+    fs.mkdirSync(FAILURE_DIR,{recursive:true});await page.screenshot({path:path.join(FAILURE_DIR,`nested-failure-${slug}.png`)});throw error;
+  } finally { await context.close(); }
+}
+
+async function assertRetainedNativeCardTransfers(browser,testCase) {
+  const slot=testCase.slots+1, child=32+slot;
+  const tokens=Array(slot).fill("");tokens[0]=",light.hidden,Inactive";tokens[slot-1]="G,,Retained";
+  const leaf="~B=Parent:123456,1|,light.retained_leaf,Leaf";
+  const initial={deviceProfile:testCase.slug,buttons:{1:";Root;;;;;subpage"},
+    subpages:{1:[`~B=Return:ABCDEF,${slot}`,...tokens].join("|"),[child]:leaf},
+    settings:{button_order:"1",future:"opaque 🌡️"}};
+  const nativeState={...nativeConfigState(testCase.slug),documentVersions:[1,2],readDepth:2,writeDepth:2,durableVersion:2,document:structuredClone(initial)};
+  const context=await browser.newContext({viewport:testCase.viewport});await installRoutes(context,testCase.slug,{nativeState});
+  const page=await context.newPage();await installFakeEventSource(page);
+  const enter=async()=>{
+    await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Root"));
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.waitForFunction(()=>document.querySelector('.sp-clockbar-subpage-title')?.textContent==="Root");
+    await page.locator(`.sp-main [data-slot="${slot}"]`).waitFor();
+  };
+  const action=async(id,name)=>{
+    await page.locator(`.sp-main [data-slot="${id}"]`).click({button:"right"});
+    await page.locator('.sp-ctx-menu').getByText(name,{exact:true}).click();
+  };
+  const paste=async()=>{
+    await page.waitForFunction(()=>document.querySelector('.sp-main')?.getAttribute('aria-disabled')==="false");
+    await page.locator('.sp-main .sp-empty-cell').first().click({button:"right"});
+    await page.locator('.sp-ctx-menu').getByText("Paste",{exact:true}).click();
+    await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="2"]')?.textContent.includes("Retained"));
+  };
+  const deleteCopy=async()=>{
+    await action(2,"Delete");await page.locator('.sp-main [data-slot="2"]').waitFor({state:"detached"});
+    assert(!Object.hasOwn(nativeState.document.subpages,34));
+  };
+  try {
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`,{waitUntil:"domcontentloaded"});await enter();
+    await action(slot,"Copy");await paste();
+    assert.strictEqual(nativeState.document.subpages[34],leaf,"copy preserves the retained folder subtree");
+    assert.strictEqual(nativeState.document.subpages[child],leaf);
+    await deleteCopy();
+    await action(slot,"Duplicate");
+    await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="2"]')?.textContent.includes("Retained"));
+    assert.strictEqual(nativeState.document.subpages[34],leaf,"duplicate uses the displayed card identity");
+    await deleteCopy();
+    await action(slot,"Cut");await paste();
+    assert(!Object.hasOwn(nativeState.document.subpages,child),"move removes the old retained owner only when committed");
+    assert.strictEqual(nativeState.document.subpages[34],leaf);
+    await page.locator(`.sp-main [data-slot="${slot}"]`).waitFor({state:"detached"});
+    assert.strictEqual(nativeState.puts.length,5,"copy/duplicate cleanup and the move each commit atomically");
+    nativeState.document=structuredClone(initial);nativeState.generation+=1;
+    await page.reload({waitUntil:"domcontentloaded"});await enter();
+    await action(slot,"Delete");await page.locator(`.sp-main [data-slot="${slot}"]`).waitFor({state:"detached"});
+    assert(!Object.hasOwn(nativeState.document.subpages,child),"delete removes the retained folder subtree");
+    assert.strictEqual(nativeState.document.subpages[1].split("|")[1],tokens[0],"inactive raw sibling survives transfers");
+    assert.strictEqual(nativeState.document.settings.future,initial.settings.future);
+    assert.strictEqual(nativeState.puts.length,6);
+    console.log(`${testCase.slug}: displayed retained card${slot} copy/duplicate/cut/delete and subtree preservation passed`);
+  } catch(error) {
+    fs.mkdirSync(FAILURE_DIR,{recursive:true});
+    await page.screenshot({path:path.join(FAILURE_DIR,`retained-transfers-${testCase.slug}.png`)}).catch(()=>{});
+    const cards=await page.locator('.sp-main [data-slot]').evaluateAll(elements=>elements.map(element=>({slot:element.getAttribute('data-slot'),text:element.textContent}))).catch(()=>[]);
+    fs.writeFileSync(path.join(FAILURE_DIR,`retained-transfers-${testCase.slug}.json`),JSON.stringify({cards,puts:nativeState.puts.length},null,2));
+    throw error;
+  } finally {await context.close();}
+}
+
+async function assertNestedWriterLimits(browser,testCase) {
+  for(const nested of [false,true]) {
+    const nativeState={...nativeConfigState(testCase.slug),documentVersions:[1,2],readDepth:2,writeDepth:1,durableVersion:1,
+      document:{deviceProfile:testCase.slug,buttons:{1:";Reader Root;;;;;subpage",2:";Other Root;;;;;subpage"},subpages:nested?{1:"~B,1|G,,Child",33:"~B,1|,light.leaf,Leaf",2:"~B,1|,light.hidden,Hidden"}:{1:"~B,1|,light.flat,Flat leaf",2:"~B"},settings:{button_order:"1",button_on_color:"112233"}}};
+    const context=await browser.newContext({viewport:testCase.viewport});await installRoutes(context,testCase.slug,{nativeState});
+    const page=await context.newPage();await installFakeEventSource(page);
+    try {
+      await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`,{waitUntil:"domcontentloaded"});
+      await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Reader Root"));
+      if(nested) {
+        assert.strictEqual(await page.locator('.sp-main').getAttribute('aria-disabled'),'false','reader-only nested configurations remain browsable');
+        assert(await page.locator('.sp-apply-btn').evaluateAll(buttons=>buttons.every(button=>button.disabled)), 'read-only configuration writes remain disabled');
+        await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+        await page.waitForFunction(()=>document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Reader Root");
+        await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+        await page.waitForFunction(()=>document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Child");
+        assert((await page.locator('.sp-main').textContent()).includes('Leaf'));
+        await page.locator('.sp-main [data-slot="1"]').click();
+        await page.locator('.sp-main .sp-empty-cell').first().click();
+        assert.strictEqual(await page.locator('.sp-settings-overlay.sp-visible').count(),0,'read-only leaf and empty cells cannot open an editor');
+        await page.locator('.sp-back-btn .sp-back-hit').click();
+        await page.waitForFunction(()=>document.querySelector('.sp-clockbar-subpage-title')?.textContent === "Reader Root");
+        await page.locator('.sp-back-btn .sp-back-hit').click();
+        await page.waitForFunction(()=>!document.querySelector('.sp-clockbar-subpage-title'));
+        assert.strictEqual(nativeState.puts.length,0);
+        await page.evaluate(events=>window.__seedEspState(events),seededEvents());
+        await openBackupControls(page);
+        const downloadPromise=page.waitForEvent("download");
+        await page.getByRole("button",{name:"Export",exact:true}).click();
+        const exported=JSON.parse(fs.readFileSync(await(await downloadPromise).path(),"utf8"));
+        assert.strictEqual(exported.version,3,"reader-only nested backups use the complete graph format");
+        assert.deepStrictEqual(Array.from(decodeNativeConfigBackupPayload(exported.native_config)),Array.from(encodePanelPageDocument(nativeState.document)),"reader-only export retains exact graph bytes and inactive pages after the firmware's v1 HTTP422");
+        assert.strictEqual(nativeState.puts.length,0,"reader-only backup performs no writes");
+      } else {
+        let heldReads=0,releaseRead;
+        const held=new Promise(resolve=>{releaseRead=resolve;});
+        nativeState.beforeRead=async()=>{++heldReads;await held;};
+        await page.evaluate(()=>window.__seedEspState([
+          {id:'text-button_order',state:'2'},
+          {id:'text/Button On Color',state:'AA0000'},
+        ]));
+        await waitForNativeState(nativeState,()=>heldReads>0,"named root events request native refresh");
+        assert.strictEqual(await page.locator('.sp-main [data-pos="0"][data-slot="1"]').count(),1,"late legacy order cannot replace the flat native snapshot while refresh is pending");
+        assert.strictEqual(await page.locator('#sp-set-on-color input[type="color"]').inputValue(),"#112233","late legacy colour cannot replace the native accent");
+        delete nativeState.beforeRead;releaseRead();
+        nativeState.document.settings.button_order="2,1";
+        nativeState.document.settings.button_on_color="445566";nativeState.generation+=1;
+        await page.evaluate(()=>window.__seedEspState([{id:'text-button_order',state:'2,1'}]));
+        await page.waitForFunction(()=>document.querySelector('.sp-main [data-pos="0"]')?.getAttribute('data-slot')==='2'&&document.querySelector('#sp-set-on-color input[type="color"]')?.value==='#445566');
+        nativeState.document.settings.button_order="1";
+        nativeState.document.settings.button_on_color="778899";nativeState.generation+=1;
+        await page.evaluate(()=>window.__seedEspState([{id:'text/Button On Color',state:'AA0000'}]));
+        await page.waitForFunction(()=>document.querySelector('.sp-main [data-pos="0"]')?.getAttribute('data-slot')==='1'&&document.querySelector('#sp-set-on-color input[type="color"]')?.value==='#778899');
+        assert.strictEqual(nativeState.puts.length,0,"external root settings refresh without a write");
+        await page.evaluate(()=>window.__seedEspState([
+          {id:'text-subpage_1_config_ext',state:''},
+          {id:'text-subpage_1_config_ext_2',state:'stale fragment'},
+        ]));
+        await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+        await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes('Flat leaf'));
+        await page.locator('.sp-main .sp-empty-cell').first().click();
+        assert.strictEqual(await page.getByRole("button",{name:"Subpage card type",exact:true}).count(),0,'reader support alone cannot enable nested creation');
+      }
+    } finally {await context.close();}
+  }
+}
+
+async function assertNestedDurableByteLimit(browser,testCase) {
+  const document={deviceProfile:testCase.slug,buttons:{1:";Budget Root;;;;;subpage"},
+    subpages:{1:"~B,1|G,,Child",33:"~B"},settings:{button_order:"1"}};
+  const nativeState={...nativeConfigState(testCase.slug),documentVersions:[1,2],readDepth:2,writeDepth:2,durableVersion:2,
+    document,maxDurableDocumentBytes:encodePanelPageDocument(document).length};
+  const before=JSON.stringify(document);
+  const context=await browser.newContext({viewport:testCase.viewport});await installRoutes(context,testCase.slug,{nativeState});
+  const page=await context.newPage();await installFakeEventSource(page);
+  try {
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`,{waitUntil:"domcontentloaded"});
+    await page.waitForSelector('.sp-main [data-slot="1"] .sp-subpage-badge');
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.locator('.sp-main .sp-empty-cell').first().click();
+    await page.getByRole("button",{name:"Switch card type",exact:true}).click();
+    if(!await page.getByLabel("Entity",{exact:true}).isVisible())await page.getByRole("button",{name:"Card Settings",exact:true}).click();
+    await page.getByLabel("Entity",{exact:true}).fill("light.over_limit");
+    await page.getByRole("button",{name:"Save",exact:true}).click();
+    await page.locator('.sp-banner.sp-error').filter({hasText:"storage capacity"}).waitFor();
+    assert(await page.locator('.sp-settings-overlay.sp-visible').isVisible(),"durable-byte rejection retains the card draft");
+    assert.strictEqual(nativeState.puts.length,0,"oversized durable document is rejected before PUT");
+    assert.strictEqual(JSON.stringify(nativeState.document),before,"durable-byte rejection leaves the entire graph unchanged");
+    console.log(`${testCase.slug}: durable-byte limit rejects nested saves before PUT and retains the draft`);
+  } finally {await context.close();}
+}
+
+function nestedEditorCases() {
+  return [...new Map(ACTIVE_CASES.map(testCase => [testCase.slots,testCase])).values()];
+}
+
+async function assertNestedBackup(browser,testCase) {
+  const slug=testCase.slug;
+  const original={deviceProfile:slug,buttons:{1:";Backup Root;;;;;subpage",32:";Hidden Root;;;;;subpage"},
+    subpages:{1:"~B=Home:ABCDEF,1|G,,Child",33:"~B=Root:123456,1|,light.leaf,Leaf",
+      32:"~B,1|G,,Dormant",1025:"~B=Hidden:0088FF,1|,light.hidden,Hidden"},
+    settings:{button_order:"1",future:"opaque\0🌡️"}};
+  const nativeState={...nativeConfigState(slug),documentVersions:[1,2],readDepth:2,writeDepth:2,durableVersion:2,
+    document:JSON.parse(JSON.stringify(original))};
+  let exported;
+  const context=await browser.newContext({viewport:testCase.viewport});await installRoutes(context,slug,{nativeState});
+  const page=await context.newPage();await installFakeEventSource(page);
+  try {
+    await page.goto(`http://espcontrol.test/${slug}?events=1`,{waitUntil:"domcontentloaded"});
+    await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Backup Root"));
+    await page.evaluate(events=>window.__seedEspState(events),seededEvents());
+    await openBackupControls(page);
+    const downloadPromise=page.waitForEvent("download");await page.getByRole("button",{name:"Export",exact:true}).click();
+    exported=JSON.parse(fs.readFileSync(await (await downloadPromise).path(),"utf8"));
+    assert.strictEqual(exported.version,3,"graph exports use an outer version older editors reject");
+    assert.strictEqual(exported.native_config.document_version,2);
+    assert.deepStrictEqual(Array.from(decodeNativeConfigBackupPayload(exported.native_config)),Array.from(encodePanelPageDocument(original)),"backup retains exact graph bytes and inactive descendants");
+    const pendingMove=testCase.slug==="guition-esp32-s3-4848s040";
+    if(pendingMove) {
+      await page.getByRole("tab",{name:"Layout",exact:true}).click();
+      await page.evaluate(async()=>{
+        const realSet=window.setTimeout,realClear=window.clearTimeout,held=new Map();
+        window.setTimeout=function(callback,delay,...args){
+          if(delay!==500)return realSet(callback,delay,...args);
+          const id=realSet(()=>{},60000);held.set(id,()=>callback(...args));return id;
+        };
+        window.clearTimeout=function(id){held.delete(id);return realClear(id);};
+        window.__releaseBackupGridTimers=()=>{
+          window.setTimeout=realSet;window.clearTimeout=realClear;const callbacks=[...held.entries()];held.clear();
+          for(const [id,callback]of callbacks){realClear(id);callback();}return callbacks.length;
+        };
+        const root=document.querySelector('.sp-main'),card=root.querySelector('[data-slot="1"]'),destination=root.querySelector('[data-pos="2"]');
+        const rect=destination.getBoundingClientRect(),dataTransfer=new DataTransfer();
+        const event=name=>new DragEvent(name,{bubbles:true,cancelable:true,dataTransfer,clientX:rect.x+rect.width/2,clientY:rect.y+rect.height/2});
+        card.dispatchEvent(event("dragstart"));destination.dispatchEvent(event("dragover"));
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+        destination.dispatchEvent(event("drop"));root.dispatchEvent(event("dragend"));
+        if(held.size!==1)throw new Error("Expected one pending grid-save debounce after the real drag/drop");
+      });
+      await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.getAttribute("data-pos")==="2");
+      nativeState.beforeCommit=async candidate=>{
+        if(candidate.buttons[1]===original.buttons[1] && nativeState.releasedGridTimers===undefined)
+          nativeState.releasedGridTimers=await page.evaluate(()=>window.__releaseBackupGridTimers());
+      };
+    }
+    nativeState.document.buttons[1]=";Changed Root;;;;;subpage";
+    nativeState.document.subpages[33]="~B,1|,light.changed,Changed";
+    nativeState.document.settings.future="changed";
+    await importBackup(page,exported,`graph-restore-${slug}`);
+    await page.waitForSelector(".sp-banner.sp-success",{timeout:15000});
+    assert.strictEqual(nativeState.puts.length,pendingMove?2:1,"pending edits finish first, then restore commits the full graph once");
+    if(pendingMove)assert.strictEqual(nativeState.releasedGridTimers,0,"a delayed old grid save cannot run while restore publishes");
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(nativeState.document)),original,"restore preserves every saved page, raw Back value and unknown setting without adding defaults");
+    await page.getByRole("tab",{name:"Layout",exact:true}).click();
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.locator('.sp-main [data-slot="1"] .sp-subpage-badge').click();
+    await page.waitForFunction(()=>document.querySelector('.sp-clockbar-subpage-title')?.textContent==="Child");
+    assert((await page.locator('.sp-main').textContent()).includes("Leaf"),"restore refreshes graph navigation and child labels");
+    await page.reload({waitUntil:"domcontentloaded"});
+    await page.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Backup Root"));
+  } finally {await context.close();}
+
+  for(const target of ["reader-only","flat-native","legacy","older-editor"]) {
+    const nested=target==="reader-only";
+    const olderBundle=path.join(ROOT,"docs/public/webserver/bundles/42f3fd87eb8cbfab59943a7643a19416ded29eddb8608498ada20e95b416fd49/www.js");
+    const frozenSource=target==="older-editor"?fs.readFileSync(olderBundle,"utf8"):"";
+    // New hardware revisions may postdate this frozen editor. Its format
+    // guard is exercised with a supported profile of the same grid size.
+    const olderProfile=target==="older-editor"?CASES.find(row=>row.slots===testCase.slots&&frozenSource.includes(row.slug)):null;
+    if(target==="older-editor")assert(olderProfile,"frozen editor has a supported profile for this grid");
+    const targetSlug=olderProfile?.slug??slug;
+    const stateForTarget=target==="legacy"?null:{...nativeConfigState(slug),documentVersions:[1,2],
+      readDepth:nested?2:1,writeDepth:1,durableVersion:1,
+      document:nested?JSON.parse(JSON.stringify(original)):{deviceProfile:targetSlug,buttons:{1:"light.original;Original"},subpages:{},settings:{button_order:"1"}}};
+    const before=JSON.stringify(stateForTarget?.document),posts=[];
+    const options={...(stateForTarget?{nativeState:stateForTarget}:{}),
+      ...(target==="older-editor"?{bundlePath:olderBundle}: {})};
+    const restricted=await browser.newContext({viewport:testCase.viewport});await installRoutes(restricted,targetSlug,options);
+    const restrictedPage=await restricted.newPage();await installFakeEventSource(restrictedPage);
+    restrictedPage.on("request",request=>{if(request.method()==="POST"||request.method()==="PUT")posts.push(request.url());});
+    try {
+      await restrictedPage.goto(`http://espcontrol.test/${targetSlug}?events=1`,{waitUntil:"domcontentloaded"});
+      await restrictedPage.waitForFunction(()=>window.__eventSources?.length>0);
+      const initialEvents=target==="older-editor"?nativeDocumentEvents(stateForTarget.document).filter(event=>
+        !/^text-subpage_\d+_/.test(event.id) && !["text-button_off_color","text-sensor_card_color"].includes(event.id)):
+        seededEvents().map(event=>event.id==="text-button_order"?{...event,state:"1"}:event);
+      await restrictedPage.evaluate(events=>window.__seedEspState(events),initialEvents);
+      if(nested) {
+        await restrictedPage.waitForFunction(()=>document.querySelector('.sp-main [data-slot="1"]')?.textContent.includes("Backup Root"));
+        await openBackupControls(restrictedPage);
+        const download=restrictedPage.waitForEvent("download");await restrictedPage.getByRole("button",{name:"Export",exact:true}).click();
+        const readonlyBackup=JSON.parse(fs.readFileSync(await (await download).path(),"utf8"));
+        assert.deepStrictEqual(readonlyBackup.native_config,exported.native_config,"reader-only firmware exports the complete graph after explicit v1 projection rejection");
+      }
+      if (target === "older-editor") {
+        await restrictedPage.getByRole("tab",{name:"Settings",exact:true}).click();
+        if (!await restrictedPage.getByText("Backup",{exact:true}).isVisible())
+          await restrictedPage.getByText("System",{exact:true}).click();
+        if (!await restrictedPage.getByRole("button",{name:"Import",exact:true}).isVisible())
+          await restrictedPage.getByText("Backup",{exact:true}).click();
+        const chooser=restrictedPage.waitForEvent("filechooser");
+        await restrictedPage.getByRole("button",{name:"Import",exact:true}).click();
+        await (await chooser).setFiles(writeJsonFixture(`graph-reject-${target}-${slug}`,exported));
+      } else await importBackup(restrictedPage,exported,`graph-reject-${target}-${slug}`);
+      const message=target==="older-editor"?"Backup was created by a newer version of EspControl":"This backup needs newer panel firmware";
+      await restrictedPage.locator(".sp-banner.sp-error").filter({hasText:message}).waitFor({timeout:10000});
+      assert.strictEqual(posts.length,0,`${target}: rejection precedes layout, PIN and other setting writes (${posts.join(", ")})`);
+      assert.strictEqual(JSON.stringify(stateForTarget?.document),before,`${target}: existing layout remains intact`);
+    } catch(error) {
+      fs.mkdirSync(FAILURE_DIR,{recursive:true});
+      fs.writeFileSync(path.join(FAILURE_DIR,`backup-${target}-${slug}.json`),JSON.stringify({posts,puts:stateForTarget?.puts,ui:await restrictedPage.evaluate(()=>({
+        text:document.body.innerText.slice(0,5000),tabs:[...document.querySelectorAll('.sp-tab,[role="tab"]')].map(el=>({text:el.textContent,rect:el.getBoundingClientRect().toJSON(),hidden:el.getAttribute("hidden")}))
+      }))},null,2));
+      await restrictedPage.screenshot({path:path.join(FAILURE_DIR,`backup-${target}-${slug}.png`)});
+      error.message=`${target}: ${error.message}`;throw error;
+    } finally {await restricted.close();}
+  }
+  console.log(`${slug}: exact graph backup/restore/reload and reader-only, flat-native, legacy and older-editor protection passed`);
+}
+
 (async function main() {
   const browser = await (process.env.ESPCONTROL_BROWSER_ENGINE === "webkit" ? webkit : chromium).launch();
   const acceptanceOnly = process.env.ESPCONTROL_BROWSER_ACCEPTANCE_ONLY === "1";
   try {
+    if (process.env.ESPCONTROL_SENSOR_THRESHOLDS_ONLY === "1") {
+      await assertSensorThresholdColours(browser);
+      await assertAdvancedSensorColours(browser);
+      await assertExtendedSensorColours(browser);
+      return;
+    }
+    if (process.env.ESPCONTROL_FLIGHTS_PREVIEW_ONLY === "1") {
+      await assertFlightsPreviewLayout(browser);
+      return;
+    }
     if (process.env.ESPCONTROL_NATIVE_LAYOUT_ONLY === "1") {
       for (const testCase of ACTIVE_CASES) await assertNativeLayoutStartup(browser, testCase);
       console.log(`Native layout startup and retry passed for ${ACTIVE_CASES.length} generated layouts.`);
@@ -8357,6 +9479,63 @@ async function assertWeatherReadingEditors(browser) {
     await assertWindSensorEditor(browser);
     if (process.env.ESPCONTROL_WIND_ONLY === "1") return;
     if (process.env.ESPCONTROL_RAINFALL_ONLY === "1") { await assertRainfallEditor(browser); return; }
+    if (process.env.ESPCONTROL_NESTED_BACKUPS_ONLY === "1") {
+      for(const testCase of nestedEditorCases()) await assertNestedBackup(browser,testCase);
+      return;
+    }
+    if (process.env.ESPCONTROL_CARD_TRANSFER_ONLY === "1") {
+      for (const testCase of ACTIVE_CASES) {
+        const context=await browser.newContext({viewport:testCase.viewport}); await installRoutes(context,testCase.slug);
+        const page=await context.newPage(), posts=[], errors=[];
+        page.on("pageerror",error=>errors.push(error.message));
+        page.on("request",request=>{if(request.method()==="POST" && new URL(request.url()).hostname==="espcontrol.test") posts.push(postRecord(request.url()));});
+        await installFakeEventSource(page);
+        try {
+          await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`,{waitUntil:"domcontentloaded"});
+          await page.waitForFunction(()=>window.__eventSources?.length>0);
+          await page.evaluate(events=>window.__seedEspState(events),seededEvents().map(event=>event.id==="text-button_order"?{...event,state:"1"}:event));
+          await assertCardTransferSmoke(page,posts,testCase.name);
+          assert.deepStrictEqual(errors,[],"legacy transfers have no script errors");
+          console.log(`${testCase.slug}: existing legacy card-transfer journey passed`);
+        } finally {await context.close();}
+      }
+      return;
+    }
+    if (process.env.ESPCONTROL_RETAINED_TRANSFER_ONLY === "1") {
+      for(const testCase of nestedEditorCases().filter(candidate=>ACTIVE_CASES.some(active=>active.slug===candidate.slug))) await assertRetainedNativeCardTransfers(browser,testCase);
+      return;
+    }
+    if (process.env.ESPCONTROL_NESTED_PAGES_ONLY === "1") {
+      for(const testCase of nestedEditorCases())
+        { await assertNestedPageEditor(browser,testCase); await assertRetainedNativeCardTransfers(browser,testCase); await assertNestedWriterLimits(browser,testCase); await assertNestedDurableByteLimit(browser,testCase); }
+      return;
+    }
+    if (process.env.ESPCONTROL_BACKUP_ADMISSION_ONLY === "1") {
+      await assertRetainedBackupAdmission(browser, ACTIVE_CASES.find(testCase => testCase.slug === "guition-esp32-s3-4848s040") || ACTIVE_CASES[0]);
+      console.log("Retained backup browser admission checks passed for missing/false/malformed/current-v1/current-v2/legacy capabilities.");
+      return;
+    }
+    if (process.env.ESPCONTROL_NATIVE_V2_ONLY === "1") {
+      const representatives = ACTIVE_CASES.filter(testCase => new Set([
+        "guition-esp32-s3-4848s040", "guition-esp32-p4-jc4880p443",
+        "guition-esp32-p4-jc1060p470", "guition-esp32-p4-jc8012p4a1-v3",
+      ]).has(testCase.slug));
+      assert(representatives.length > 0, "v2 browser checks require a representative supported profile");
+      await assertRetainedBackupAdmission(browser, representatives.find(testCase => testCase.slug === "guition-esp32-s3-4848s040") || representatives[0]);
+      for (const testCase of representatives) {
+        await assertNativeProfileJourney(browser, testCase, [1, 2]);
+        await assertNativeBackupPreservation(browser, testCase, [1, 2]);
+      }
+      await assertNativeProfileJourney(browser, representatives.find(testCase => testCase.slug === "guition-esp32-s3-4848s040") || representatives[0], [1]);
+      console.log(`Negotiated v2 editing/restore and exact v1 backup checks passed for ${representatives.length} representative layouts, plus a v1-only firmware journey.`);
+      return;
+    }
+    if (process.env.ESPCONTROL_BACKUP_SNAPSHOT_ONLY === "1") {
+      for (const testCase of ACTIVE_CASES) await assertNativeBackupPreservation(browser, testCase);
+      await assertNamingOfflineBackups(browser);
+      console.log(`Backup snapshot browser checks passed for ${ACTIVE_CASES.length} layouts and older firmware.`);
+      return;
+    }
     if (process.env.ESPCONTROL_CAMERA_DIMMING_ONLY === "1") {
       for (const testCase of ACTIVE_CASES) await assertCameraScreensaverDimming(browser, testCase);
       console.log(`Camera dimming browser checks passed for ${ACTIVE_CASES.length} layouts.`);
@@ -8423,6 +9602,10 @@ async function assertWeatherReadingEditors(browser) {
 
     await assertRainfallEditor(browser);
     await assertWeatherReadingEditors(browser);
+    await assertSensorThresholdColours(browser);
+    await assertAdvancedSensorColours(browser);
+    await assertExtendedSensorColours(browser);
+    await assertFlightsPreviewLayout(browser);
     await assertWeatherWidthScaling(browser);
     await assertS3ForecastEditorLayout(browser);
     if (process.env.ESPCONTROL_RESET_ONLY === "1") {
@@ -8437,9 +9620,18 @@ async function assertWeatherReadingEditors(browser) {
       await assertPageTitleEvents(browser);
       await assertRotationStartupOrdering(browser);
     }
+    for (const testCase of nestedEditorCases()) {
+      await assertNestedPageEditor(browser,testCase);
+      await assertRetainedNativeCardTransfers(browser,testCase);
+      await assertNestedBackup(browser,testCase);
+      await assertNestedWriterLimits(browser,testCase);
+      await assertNestedDurableByteLimit(browser,testCase);
+    }
     await assertHostedCompatibility(browser);
     await assertFirmwareRetryFeedback(browser);
     await assertResetControls(browser);
+    await assertRetainedBackupAdmission(browser, ACTIVE_CASES.find(testCase => testCase.slug === "guition-esp32-s3-4848s040") || ACTIVE_CASES[0]);
+    await assertNativeProfileJourney(browser, ACTIVE_CASES[0], [1]);
     for (const testCase of ACTIVE_CASES) {
       await assertSensorValueScreensaver(browser, testCase);
       await assertCameraScreensaverDimming(browser, testCase);
@@ -8448,7 +9640,8 @@ async function assertWeatherReadingEditors(browser) {
         await assertMediaModalSettingsJourney(browser, testCase);
       }
       await assertNativeLayoutStartup(browser, testCase);
-      await assertNativeProfileJourney(browser, testCase);
+      await assertNativeProfileJourney(browser, testCase, [1, 2]);
+      await assertNativeBackupPreservation(browser, testCase, [1, 2]);
       await assertLegacyProfileFallback(browser, testCase);
       if (testCase.exerciseInteractions) await assertLegacyRestoreVerificationFailure(browser, testCase);
       await assertOfflineProfileFallback(browser, testCase);

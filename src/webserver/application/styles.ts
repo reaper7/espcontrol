@@ -107,7 +107,6 @@ export function createWebStyles(dragAnimation: boolean): string {
         ".sp-media-group-active{box-shadow:inset 0 0 0 3px var(--accent)}" +
         ".sp-btn-label{display:block;max-height:var(--btn-label-max-height);overflow:hidden;word-break:break-word;min-height:0}" +
         ".sp-btn.sp-weather-wind-card>.sp-btn-label{max-height:none}" +
-        ".sp-weather-wind-speed{display:block;margin-top:.2em}" +
         ".sp-editable-title{cursor:text;pointer-events:auto}.sp-editable-title:focus-visible{outline:2px solid currentColor;outline-offset:2px}" +
         ".sp-card-name-input{display:block;box-sizing:border-box;width:100%;min-width:0;margin:0;padding:0;border:0;border-bottom:1px solid currentColor;border-radius:0;outline:none;background:transparent;color:inherit;font:inherit;line-height:inherit;user-select:text}" +
         ".sp-image-label-stack:has(.sp-card-name-input){min-width:5em;max-width:100%;font-size:var(--btn-label);line-height:1.2;color:#fff}" +
@@ -121,13 +120,19 @@ export function createWebStyles(dragAnimation: boolean): string {
         ".sp-clock-left-mid{justify-content:center;align-items:flex-start}" +
         ".sp-clock-centered{justify-content:center;align-items:center}" +
         ".sp-forecast-preview{white-space:nowrap;gap:0}" +
-        ".sp-btn.sp-rainfall-card>.sp-btn-label{max-height:none}.sp-rainfall-value{display:block;margin-top:.2em}" +
+        ".sp-btn.sp-rainfall-card>.sp-btn-label{max-height:none}" +
         ".sp-weather-daily-card{font-size:var(--btn-label)}" +
         ".sp-weather-days{display:grid;width:100%;height:100%;min-height:0;align-items:stretch;overflow:hidden;gap:1.25em}" +
-        ".sp-weather-day{min-width:0;min-height:0;display:flex;flex-direction:column;align-items:flex-start;text-align:left;gap:.2em;font-size:var(--btn-label);white-space:nowrap}" +
-        ".sp-weather-day[hidden]{display:none}.sp-weather-day .mdi{font-size:var(--btn-icon);line-height:1;margin-bottom:auto}" +
+        ".sp-weather-day,.sp-flights-reading{min-width:0;min-height:0;display:flex;flex-direction:column;align-items:flex-start;text-align:left;gap:.2em;font-size:var(--btn-label);white-space:nowrap}" +
+        ".sp-weather-day[hidden]{display:none}.sp-weather-day .mdi,.sp-flights-reading .mdi{font-size:var(--btn-icon);line-height:1;margin-bottom:auto}" +
+        ".sp-flights-reading{flex:1;line-height:1.2}.sp-flights-count{flex-shrink:0}" +
         ".sp-weather-grid .sp-weather-day{justify-content:center}.sp-weather-grid .sp-weather-day .mdi{margin-bottom:var(--weather-icon-gap)}" +
-        ".sp-weather-wind-speed,.sp-rainfall-value,.sp-weather-temperature-high{white-space:nowrap;font-size:var(--btn-small-text);color:var(--card-text-color,var(--preview-text-primary));opacity:.7}" +
+        ".sp-card-sublabel{font-size:var(--btn-small-text);color:var(--card-text-color,var(--preview-text-primary));opacity:.7}" +
+        ".sp-card-sublabel{white-space:nowrap}" +
+        ".sp-card-sublabel-line{display:block;margin-top:.2em}" +
+        ".sp-card-label-stack.sp-btn-label-row{flex-direction:column;align-items:stretch}" +
+        ".sp-card-label-stack .sp-card-sublabel{overflow:hidden;text-overflow:ellipsis}" +
+        ".sp-flights-sublabel{max-width:100%;flex-shrink:0;white-space:normal;overflow-wrap:anywhere;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2}" +
         ".sp-sensor-value{font-size:var(--btn-icon);line-height:1;font-weight:300}" +
         ".sp-sensor-unit{font-size:var(--btn-label);line-height:1;color:var(--card-text-color,var(--preview-text-primary))}" +
         ".sp-slider-preview{position:absolute;inset:0;border-radius:var(--r);overflow:hidden;pointer-events:none}" +
@@ -570,6 +575,18 @@ export function createWebStyles(dragAnimation: boolean): string {
         ".sp-card-color-editor{display:flex;flex-direction:column;gap:24px}" +
         ".sp-card-color-editor .sp-field{margin-bottom:0}" +
         ".sp-card-color-editor .sp-segment{margin-bottom:16px}" +
+        ".sp-color-rule{border:1px solid var(--border);border-radius:8px;padding:12px;gap:12px}" +
+        ".sp-color-rule-header,.sp-color-rule-actions{display:flex;align-items:center;gap:6px}" +
+        ".sp-color-rule-header{justify-content:space-between}" +
+        ".sp-color-rule-actions button:disabled{opacity:.4;cursor:default}" +
+        ".sp-color-rule-picker>button{cursor:pointer;margin:0 0 8px;padding:0;border:0;background:none;color:var(--text2);font:inherit;font-size:var(--text-sm)}" +
+        ".sp-color-rule-swatch{display:inline-block;width:14px;height:14px;border:1px solid var(--border);border-radius:50%;margin-inline-start:8px;vertical-align:middle}" +
+        ".sp-color-rule-result{display:block;margin-top:8px;padding-inline-start:8px;border-inline-start:4px solid var(--border);font-size:var(--text-sm)}" +
+        ".sp-color-rule-test:not(.sp-open)>.sp-disclosure-body{display:none}" +
+        ".sp-color-rule-preview-frame{width:min(128px,100%);margin-top:12px;overflow:hidden;font-family:Roboto,sans-serif}" +
+        ".sp-color-rule-preview-screen{width:calc(100% / var(--grid-column-fraction, .333333));container-type:inline-size}" +
+        ".sp-color-rule-preview.sp-btn{width:calc(100% * var(--grid-column-fraction, .333333));aspect-ratio:1;cursor:default}" +
+        ".sp-color-rule-preview.sp-btn:hover{filter:none}" +
         ".sp-card-color-header{position:relative}" +
         ".sp-disclosure.sp-open .sp-card-color-header .sp-disclosure-button{gap:56px}" +
         ".sp-disclosure:not(.sp-open) .sp-card-color-header .sp-card-header-action{display:none}" +
