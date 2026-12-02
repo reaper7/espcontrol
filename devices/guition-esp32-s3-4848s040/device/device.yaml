@@ -315,6 +315,7 @@ switch:
     on_turn_off:
       then:
         - lambda: 'notify_internal_relay_changed("relay_1", false);'
+        - switch.turn_off: relay_2
 
   - platform: gpio
     name: Relay 2
@@ -326,6 +327,7 @@ switch:
     on_turn_on:
       then:
         - lambda: 'notify_internal_relay_changed("relay_2", true);'
+        - switch.turn_on: relay_1
     on_turn_off:
       then:
         - lambda: 'notify_internal_relay_changed("relay_2", false);'
