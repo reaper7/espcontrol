@@ -6464,6 +6464,113 @@ async function assertGuestWifiSettings(page, label) {
   await page.waitForFunction(() => !document.querySelector(".sp-settings-overlay.sp-visible"));
 }
 
+async function assertAiLayoutAccessSettings(browser, testCase) {
+  const nativeState = nativeConfigState(testCase.slug);
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  await installRoutes(context, testCase.slug, { nativeState });
+  const page = await context.newPage();
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined });
+    document.execCommand = (command) => {
+      if (command !== "copy" || !window.allowCopy) return false;
+      window.copiedText = document.activeElement.value;
+      return true;
+    };
+    window.allowCopy = true;
+  });
+  await installFakeEventSource(page);
+  try {
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, { waitUntil: "domcontentloaded" });
+    async function openToggle() {
+      await page.getByRole("tab", { name: "System", exact: true }).click();
+      await page.getByRole("heading", { name: "MCP Server", exact: true }).click();
+      const toggle = page.getByRole("checkbox", { name: "Allow AI layout access" });
+      await page.waitForFunction(() => document.querySelector("#sp-set-ai-layout-access")?.disabled === false);
+      return toggle;
+    }
+
+    const heading = page.getByRole("heading", { name: "MCP Server", exact: true });
+    const badge = page.locator('.card-header [aria-label="MCP server on"]');
+    const toggle = await openToggle();
+    await heading.click();
+    assert(await badge.isHidden(), "the collapsed MCP header has no On badge while disabled");
+    await heading.click();
+    const banner = page.locator(".sp-info-panel#sp-ai-layout-access-description");
+    assert(await banner.isVisible(), "MCP Server shows its description in the info banner");
+    assert.equal(await banner.innerText(), "Turn on access to arrange your display with your AI assistant.");
+    assert.equal(await toggle.getAttribute("aria-describedby"), "sp-ai-layout-access-description");
+    assert.equal(await toggle.isChecked(), false, "AI layout access defaults to off");
+    assert.equal(nativeState.puts.length, 0, "Viewing the toggle never opts the panel in");
+    assert(await page.getByRole("link", { name: "Setup guide" }).isVisible());
+    assert(await page.getByRole("button", { name: "Copy prompt" }).isHidden());
+    assert(await page.getByRole("button", { name: "Setup prompt", exact: true }).isHidden());
+    assert(await page.getByRole("button", { name: "Manual setup" }).isHidden());
+    const track = page.locator("#sp-set-ai-layout-access + .sp-toggle-track");
+    await track.click();
+    await waitForNativeState(nativeState, () => nativeState.document.settings.ai_layout_access === "1",
+      "enabling AI layout access persists the setting");
+    await heading.click();
+    await badge.waitFor({ state: "visible" });
+    assert.equal(await badge.innerText(), "ON");
+
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.getByRole("tab", { name: "System", exact: true }).click();
+    await badge.waitFor({ state: "visible" });
+    assert(await page.locator("#sp-set-ai-layout-access").isHidden(),
+      "the saved On badge appears before expanding the MCP card");
+    const savedToggle = await openToggle();
+    assert.equal(await savedToggle.isChecked(), true, "AI layout access remains on after reload");
+    assert(await badge.isHidden(), "the toggle shows the state while the MCP card is open");
+
+    const serverUrl = "http://espcontrol.test/api/v1/espcontrol/mcp";
+    assert.equal(await banner.innerText(), "Open Setup prompt, then copy and paste it into your AI assistant.");
+    const manual = page.getByRole("button", { name: "Manual setup" });
+    assert.equal(await manual.getAttribute("aria-expanded"), "false");
+    assert(await page.getByLabel("Server URL").isHidden());
+
+    const setup = page.getByRole("button", { name: "Setup prompt", exact: true });
+    const promptField = page.getByRole("textbox", { name: "Setup prompt" });
+    assert.equal(await setup.getAttribute("aria-expanded"), "false");
+    assert(await promptField.isHidden(), "the prompt panel starts collapsed");
+    await setup.press("Space");
+    assert.equal(await setup.getAttribute("aria-expanded"), "true");
+    assert(await promptField.isVisible(), "opening Setup prompt shows the prompt");
+    const visiblePrompt = await promptField.inputValue();
+    assert.equal(visiblePrompt, `Help me connect my EspControl display using MCP at ${serverUrl}.`);
+
+    const copyPrompt = page.getByRole("button", { name: "Copy prompt" });
+    await copyPrompt.click();
+    assert.equal(await page.evaluate(() => window.copiedText), visiblePrompt);
+
+    await page.evaluate(() => { window.allowCopy = false; });
+    await copyPrompt.click();
+    assert(await promptField.evaluate(el => document.activeElement === el &&
+      el.selectionStart === 0 && el.selectionEnd === el.value.length),
+      "the prompt is selected when clipboard access is blocked");
+
+    await page.setViewportSize({ width: 360, height: 740 });
+    assert(await page.locator(".sp-mcp-setup").evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+      "MCP setup fits a narrow viewport");
+    await manual.click();
+    assert.equal(await manual.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.getByLabel("Server URL").inputValue(), serverUrl);
+    assert(await page.locator(".sp-mcp-setup").evaluate(el => el.scrollWidth <= el.clientWidth + 1),
+      "expanded manual setup fits a narrow viewport");
+    await page.evaluate(() => { window.allowCopy = true; });
+    await page.getByRole("button", { name: "Copy URL" }).click();
+    assert.equal(await page.evaluate(() => window.copiedText), serverUrl);
+
+    await track.click();
+    await waitForNativeState(nativeState, () => !("ai_layout_access" in nativeState.document.settings),
+      "turning AI layout access off removes the opt-in");
+    await copyPrompt.waitFor({ state: "hidden" });
+    await heading.click();
+    await badge.waitFor({ state: "hidden" });
+  } finally {
+    await context.close();
+  }
+}
+
 async function assertNativeLayoutStartup(browser, testCase) {
   const nativeState = nativeConfigState(testCase.slug);
   const context = await browser.newContext({ viewport: testCase.viewport });
@@ -8138,6 +8245,44 @@ async function assertWeatherWidthScaling(browser) {
   } finally { await page.close(); }
 }
 
+async function assertForecastOrderPreviews(browser) {
+  const slug = "guition-esp32-p4-jc1060p470-v2";
+  const nativeState = nativeConfigState(slug);
+  nativeState.document.buttons[1] = "weather.home;;Auto;Auto;;;weather;today";
+  nativeState.document.buttons[2] = "weather.home;;Auto;Auto;;;weather;tomorrow";
+  nativeState.document.buttons[3] = "weather.home;;Auto;Auto;;;weather;daily";
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  try {
+    await installRoutes(context, slug, { nativeState });
+    const page = await context.newPage();
+    await installFakeEventSource(page);
+    await page.goto(`http://espcontrol.test/${slug}?events=1`);
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await seedNativeDocument(page, nativeState);
+
+    const highFirst = [["18°/2°"], ["20°/9°"], ["18°/2°", "20°/9°", "18°/14°", "20°/13°", "14°/6°", "18°/10°", "19°/11°", "17°/8°"]];
+    const lowFirst = highFirst.map(ranges => ranges.map(range => range.split("/").reverse().join("/")));
+    const readRanges = () => Promise.all([1, 2, 3].map(slot => page
+      .locator(`.sp-main [data-slot="${slot}"] .sp-weather-temperature-high`).allTextContents()));
+    assert.deepStrictEqual(await readRanges(), highFirst, "All forecast periods default to High/Low");
+
+    await page.getByRole("tab", { name: "System", exact: true }).click();
+    const order = page.getByLabel("Forecast Order", { exact: true });
+    if (!(await order.isVisible())) await page.getByRole("heading", { name: "Temperature", exact: true }).click();
+    await order.selectOption("Low/High");
+    await page.getByRole("tab", { name: "Layout", exact: true }).click();
+    assert.deepStrictEqual(await readRanges(), lowFirst, "Changing Forecast Order updates every preview immediately");
+
+    await page.evaluate(() => window.__seedEspState([
+      { id: "select-screen__forecast_order", value: "High/Low", state: "High/Low" },
+    ]));
+    assert.deepStrictEqual(await readRanges(), highFirst, "A device update restores High/Low in every preview");
+    console.log("Today, Tomorrow and Week previews follow both forecast orders.");
+  } finally {
+    await context.close();
+  }
+}
+
 async function assertS3ForecastEditorLayout(browser) {
   const measureDay = day => {
     const left = day.getBoundingClientRect().left;
@@ -9565,6 +9710,7 @@ async function assertNestedBackup(browser,testCase) {
       return;
     }
     if (process.env.ESPCONTROL_NATIVE_LAYOUT_ONLY === "1") {
+      await assertAiLayoutAccessSettings(browser, ACTIVE_CASES[0]);
       for (const testCase of ACTIVE_CASES) await assertNativeLayoutStartup(browser, testCase);
       console.log(`Native layout startup and retry passed for ${ACTIVE_CASES.length} generated layouts.`);
       return;
@@ -9606,6 +9752,7 @@ async function assertNestedBackup(browser,testCase) {
       return;
     }
     if (process.env.ESPCONTROL_FORECAST_PERIOD_ONLY === "1") {
+      await assertForecastOrderPreviews(browser);
       await assertS3ForecastEditorLayout(browser);
       await assertWeatherReadingEditors(browser);
       return;
@@ -9730,6 +9877,7 @@ async function assertNestedBackup(browser,testCase) {
       console.log(`Card curve preset checks passed for ${ACTIVE_CASES.length} generated layouts.`);
       return;
     }
+    await assertAiLayoutAccessSettings(browser, ACTIVE_CASES[0]);
     await assertCardCurveSettings(browser, ACTIVE_CASES[0]);
     for (const testCase of ACTIVE_CASES) {
       await assertDevicePreviewScale(browser, testCase);
@@ -9747,6 +9895,7 @@ async function assertNestedBackup(browser,testCase) {
     await assertExtendedSensorColours(browser);
     await assertFlightsPreviewLayout(browser);
     await assertWeatherWidthScaling(browser);
+    await assertForecastOrderPreviews(browser);
     await assertS3ForecastEditorLayout(browser);
     if (process.env.ESPCONTROL_RESET_ONLY === "1") {
       await assertResetControls(browser);

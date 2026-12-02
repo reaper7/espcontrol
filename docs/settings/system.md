@@ -7,11 +7,11 @@ description: Configure EspControl language, time, temperature units, device nami
 
 Open **System** on your [device setup page](/features/setup) to manage preferences and device controls.
 
-Set your timezone first, then choose **Apply Configuration** after editing preferences. Export a backup before resetting or changing firmware versions. Naming, firmware installation, and reset controls have their own restart steps; some controls require supported hardware or firmware.
+Set your timezone first. Use **Apply Configuration** for changes that require a restart. Export a backup before resetting or changing firmware versions. Naming, firmware installation, and reset controls have their own restart steps; some controls require supported hardware or firmware.
 
 ## Preferences
 
-Open **System > Preferences** for language, local time, and temperature units.
+Open **System > Preferences** for language, local time, temperature units, and forecast order.
 
 ### Language
 
@@ -48,6 +48,15 @@ To show or hide the time on the panel, edit the Clock item in **Layout**, or con
 
 Open **System > Preferences > Temperature** on your [device setup page](/features/setup). Set **Temperature Unit** to **Auto**, **°C**, or **°F**. Auto selects °F for US and US-territory timezones, otherwise °C.
 
+#### Forecast Order
+
+In **System > Preferences > Temperature**, find **Forecast Order** directly below **Temperature Unit**.
+
+- **High/Low** is the default and shows the high first, for example **19°/10°**.
+- **Low/High** shows the low first, for example **10°/19°**.
+
+The order updates immediately in the Today, Tomorrow and Week cards, their setup previews, and the forecast details popup. Your choice is saved on the panel and included in backups. [Weather cards](/card-types/weather)
+
 #### Choose the Clock-Bar Sensor
 
 1. Open **Layout** and select **Temperature** in the top-bar preview.
@@ -67,6 +76,10 @@ The bar shows one temperature sensor. Hiding its preview item keeps the sensor s
 The address includes a hardware suffix, for example `kitchen-b2c3.local`. Clearing the name restores the firmware's original name and address. Normal firmware updates keep the custom name.
 
 Home Assistant entity IDs stay unchanged, and a name set manually in Home Assistant takes precedence. ESPHome action names include the hostname: update automations using actions such as `esphome.<old_name>_navigate`. Reload the ESPHome integration if it still lists the old action names. Update router-managed DNS entries separately if needed.
+
+## MCP Server
+
+Open **System > MCP Server** and turn on **Allow AI layout access** to let your AI assistant read the layout and draft changes for this display. The switch is off by default and saves immediately. Turning it off also blocks review and approval of pending drafts. Open **Setup prompt** and select **Copy prompt** to paste it into your AI assistant. Open **Manual setup** for the server URL or use the **Setup guide** for client-specific steps.
 
 ## Backup
 
