@@ -241,6 +241,7 @@ api:
 # stops working once the application starts.
 logger:
   hardware_uart: UART0
+  level: DEBUG
 
 wifi:
   use_psram: true
@@ -400,6 +401,8 @@ i2c:
   scl:
     number: 45
     ignore_strapping_warning: true
+  scan: true
+  id: bus_a
 
 touchscreen:
   - platform: gt911
