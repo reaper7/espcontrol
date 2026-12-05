@@ -669,61 +669,73 @@ script:
   - id: touch_threshold
     then:
       - lambda: |-
-         // =========================================================================
-         // CONFIGURATION FOR GUITION 4848S040
-         // =========================================================================
-          const uint8_t NEW_THRESHOLD  = 60;   // Increased touch threshold (ghost touch reduction)
-         // =========================================================================
+          // =========================================================================
+          // CONFIGURATION FOR GUITION 4848S040 (via bus_a)
+          // =========================================================================
+          const uint8_t NEW_THRESHOLD = 60; // Próg dotyku (0x8058)
+          const uint8_t NEW_LEAVE     = 45; // Próg puszczenia (0x8059)
+          // =========================================================================
 
-          ESP_LOGI("gt911_init", "Starting GT911 register configuration via device object...");
-
-         // 1. Read 186 bytes of configuration (from 0x8047 to 0x8100)
-          uint8_t config[186] = {0};
+          uint8_t gt911_addr = 0x5D;
           uint8_t reg_addr[2] = {0x80, 0x47};
 
-         // id(my_touchscreen) exposes I2C read and write methods directly as an I2CDevice
-          if (!id(my_touchscreen).write(reg_addr, 2)) {
-            ESP_LOGE("gt911_init", "No response from GT911!");
+          // 1. Automatyczne wykrycie adresu (0x5D lub 0x14) z REPEATED START (false)
+          if (id(bus_a).write(0x5D, reg_addr, 2, false) != esphome::i2c::ERROR_OK) {
+            if (id(bus_a).write(0x14, reg_addr, 2, false) == esphome::i2c::ERROR_OK) {
+              gt911_addr = 0x14;
+            } else {
+              ESP_LOGE("gt911_init", "Brak odpowiedzi GT911 na 0x5D oraz 0x14!");
+              return;
+            }
+          }
+
+          // 2. Odczyt 186 bajtów konfiguracji (od 0x8047 do 0x8100)
+          uint8_t config[186] = {0};
+          if (id(bus_a).read(gt911_addr, config, 186) != esphome::i2c::ERROR_OK) {
+            ESP_LOGE("gt911_init", "Błąd odczytu konfiguracji spod adresu 0x%02X!", gt911_addr);
             return;
           }
 
-          if (!id(my_touchscreen).read(config, 186)) {
-            ESP_LOGE("gt911_init", "Error reading configuration from GT911!");
-            return;
+          ESP_LOGI("gt911_init", "GT911 (0x%02X) -> Obecny Touch: %d, Leave: %d", gt911_addr, config[17], config[18]);
+
+          // 3. Ochrona Flash: jeśli wartości są już zapisane, wymuś tylko rekalibrację matrycy
+          if (config[17] == NEW_THRESHOLD && config[18] <= NEW_LEAVE) {
+            ESP_LOGI("gt911_init", "Próg %d jest już zapisany w pamięci GT911. Pomijam zapis Flash.", NEW_THRESHOLD);
+          } else {
+            // Modyfikacja progów
+            config[17] = NEW_THRESHOLD;
+            if (config[18] >= NEW_THRESHOLD) {
+              config[18] = NEW_LEAVE;
+            }
+
+            // Przeliczenie sumy kontrolnej (0x80FF)
+            uint8_t checksum = 0;
+            for (int i = 0; i < 184; i++) {
+              checksum += config[i];
+            }
+            config[184] = (~checksum) + 1;
+            config[185] = 0x01; // Config_Fresh (0x8100) -> zapisz w Flash
+
+            uint8_t write_buffer[188];
+            write_buffer[0] = 0x80;
+            write_buffer[1] = 0x47;
+            memcpy(&write_buffer[2], config, 186);
+
+            if (id(bus_a).write(gt911_addr, write_buffer, 188, true) != esphome::i2c::ERROR_OK) {
+              ESP_LOGE("gt911_init", "Błąd zapisu nowej konfiguracji!");
+              return;
+            }
+
+            ESP_LOGW("gt911_init", "Zapisano nowy próg %d (Leave: %d, Checksum: 0x%02X)", config[17], config[18], config[184]);
           }
 
-         // 2. Modify touch threshold: index 17 (0x8058 - 0x8047)
-          config[17] = NEW_THRESHOLD;
-
-         // 3. Calculate checksum for register 0x80FF (index 184)
-          uint8_t checksum = 0;
-          for (int i = 0; i < 184; i++) {
-            checksum += config[i];
-          }
-          checksum = (~checksum) + 1;
-
-          config[184] = checksum; 
-          config[185] = 0x01;     // Config_Fresh flag (0x8100)
-
-         // 4. Write modified configuration (2 bytes of address + 186 bytes of data = 188)
-          uint8_t write_buffer[188];
-          write_buffer[0] = 0x80;
-          write_buffer[1] = 0x47;
-          memcpy(&write_buffer[2], config, 186);
-
-          if (!id(my_touchscreen).write(write_buffer, 188)) {
-            ESP_LOGE("gt911_init", "Error writing new configuration!");
-            return;
-          }
-
-          ESP_LOGW("gt911_init", "Saved threshold %d (Checksum: 0x%02X)", NEW_THRESHOLD, checksum);
-
-         // 5. Force capacitive re-calibration (Noise reset)
+          // 4. Wymuszenie rekalibracji pojemnościowej (Noise reset) przy każdym starcie
           delay(10);
           uint8_t reset_cmd[3] = {0x80, 0x40, 0x04};
-          if (id(my_touchscreen).write(reset_cmd, 3)) {
-            ESP_LOGI("gt911_init", "Successfully forced sensor matrix re-calibration!");
+          if (id(bus_a).write(gt911_addr, reset_cmd, 3, true) == esphome::i2c::ERROR_OK) {
+            ESP_LOGI("gt911_init", "Wymuszono rekalibrację matrycy dotykowej!");
           }
+
 
 select:
   - platform: template
