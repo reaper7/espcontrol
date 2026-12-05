@@ -666,7 +666,6 @@ script:
                         - lvgl.display.set_rotation: 180
       - script.execute: camera_screensaver_request_image
 
-script:
   - id: touch_threshold
     then:
       - lambda: |-
