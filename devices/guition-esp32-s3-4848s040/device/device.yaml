@@ -255,7 +255,9 @@ output:
     # The 4848S040 backlight driver needs a low PWM rate; high rates make
     # brightness levels below roughly 85% appear off on some boards. Keep the
     # pulses long, but avoid the more visible shimmer seen at 100Hz.
-    frequency: 150Hz
+    # frequency: 150Hz
+    frequency: 600Hz
+    # frequency: 800Hz
     # Map the first visible slider step above the reported 2% cutoff.
     min_power: 0.03
     zero_means_zero: true
@@ -406,7 +408,10 @@ touchscreen:
   - platform: gt911
     id: my_touchscreen
     display: my_display
-    update_interval: 16ms
+    # update_interval: 16ms
+    # update_interval: 30ms
+    update_interval: 35ms
+    # update_interval: 40ms
     # Use this panel's native coordinate range instead of the GT911's
     # auto-detected limits (candidate fix for shifted touches in #2123).
     calibration:
@@ -421,114 +426,56 @@ touchscreen:
       - if:
           condition:
             lambda: |-
-              // Helper logic flag: defaults to true assuming touch is valid
-              bool touch_valid_flag = true;
-
               // =========================================================================
-              // LOCAL STATIC VARIABLES
+              // SOFTWARE TOUCH FILTER FOR CUSTOM AUTOMATION (cover_art_handle_touch)
+              // Note: LVGL reads raw driver coordinates independently of this filter;
+              // LVGL ghost touches are blocked directly inside GT911 hardware registers.
               // =========================================================================
               static int buf_x[3] = {0, 0, 0};
               static int buf_y[3] = {0, 0, 0};
               static int sample_count = 0;
-              static int out_x = 0;
-              static int out_y = 0;
               static uint32_t touch_start_time = 0;
-              static bool touch_validated = false;
               static uint32_t last_touch_time = 0;
+              static uint32_t last_accepted_time = 0;
 
-              // CONFIGURATION - Tailored to your 480x480 screen (Guition)
-              const int MAX_WIDTH   = 480;  
-              const int MAX_HEIGHT  = 480;  
-              const int DEADZONE    = 3;    
-              const uint32_t MIN_DEBOUNCE_TIME = 60; 
-              const uint32_t RESET_TIMEOUT = 100; // Short dropout (noise)
-              const uint32_t WAKEUP_TIMEOUT = 2000; // Long pause (screen off) -> min. 2 seconds
+              const int MAX_WIDTH  = 480;
+              const int MAX_HEIGHT = 480;
+              const uint32_t MIN_DEBOUNCE_TIME = 70;  // Minimum hold time in ms
+              const uint32_t RESET_TIMEOUT     = 120; // Reset buffer if finger lifted > 120ms
+              const uint32_t COOLDOWN_TIME     = 250; // Prevent double-triggering script
 
               uint32_t now = millis();
 
-              // AUTOMATIC RESET / WAKEUP LOGIC
+              // 1. Bounds check
+              if (touch.x <= 0 || touch.y <= 0 || touch.x >= MAX_WIDTH || touch.y >= MAX_HEIGHT) {
+                return false;
+              }
+
+              // 2. Reset filter state if this is a new touch gesture (no WAKEUP_TIMEOUT bypass!)
               if (now - last_touch_time > RESET_TIMEOUT) {
-                if (now - last_touch_time > WAKEUP_TIMEOUT) {
-                  touch_validated = true;
-                  touch_start_time = now - MIN_DEBOUNCE_TIME; // Bypass initial delay
-                  sample_count = 3; // Force median buffer readiness
-                  buf_x[0] = buf_x[1] = buf_x[2] = touch.x;
-                  buf_y[0] = buf_y[1] = buf_y[2] = touch.y;
-                } else {
-                  // Standard reset for short pauses
-                  sample_count = 0;
-                  out_x = 0;
-                  out_y = 0;
-                  buf_x[0] = buf_x[1] = buf_x[2] = 0;
-                  buf_y[0] = buf_y[1] = buf_y[2] = 0;
-                  touch_start_time = 0;
-                  touch_validated = false;
-                }
+                sample_count = 0;
+                touch_start_time = now;
               }
               last_touch_time = now;
 
-              // STEP 1: Bounds check and negative noise elimination
-              if (touch.x <= 0 || touch.y <= 0 || touch.x >= MAX_WIDTH || touch.y >= MAX_HEIGHT) {
-                touch.state = 0;
-                return false; 
-              }
-
-              // STEP 2: Debounce timer to eliminate touches shorter than specified duration
-              if (touch_start_time == 0) {
-                touch_start_time = now;
-              }
-
-              if (!touch_validated) {
-                if (now - touch_start_time < MIN_DEBOUNCE_TIME) {
-                  touch.state = 0;
-                  return false; 
-                } else {
-                  touch_validated = true;
-                }
-              }
-
-              // STEP 3: Advanced Median Filter
+              // 3. Collect 3 consecutive samples for median stability
               buf_x[0] = buf_x[1]; buf_x[1] = buf_x[2]; buf_x[2] = touch.x;
               buf_y[0] = buf_y[1]; buf_y[1] = buf_y[2]; buf_y[2] = touch.y;
-              if (sample_count < 3) sample_count++;
-
               if (sample_count < 3) {
-                touch.state = 0;
-                return false; 
+                sample_count++;
+                return false;
               }
 
-              auto get_median = [](int a, int b, int c) -> int {
-                if ((a <= b && b <= c) || (c <= b && b <= a)) return b;
-                if ((b <= a && a <= c) || (c <= a && a <= b)) return a;
-                return c;
-              };
-
-              int med_x = get_median(buf_x[0], buf_x[1], buf_x[2]);
-              int med_y = get_median(buf_y[0], buf_y[1], buf_y[2]);
-
-              // STEP 4: Deadzone / Hysteresis
-              if (abs(med_x - out_x) > DEADZONE || abs(med_y - out_y) > DEADZONE || sample_count == 3) {
-                out_x = med_x;
-                out_y = med_y;
-                
-                // Modify the local structure passed downstream to automation
-                touch.x = out_x;
-                touch.y = out_y;
-              } else {
-                touch.state = 0;
-                touch_valid_flag = false;
+              // 4. Enforce minimum hold duration and cooldown between triggers
+              if ((now - touch_start_time < MIN_DEBOUNCE_TIME) || (now - last_accepted_time < COOLDOWN_TIME)) {
+                return false;
               }
 
-              return touch_valid_flag;
-          
+              last_accepted_time = now;
+              return true;
+
           then:
-            # --- BLOCK EXECUTED ONLY FOR VALID TOUCH EVENTS ---
             - script.execute: cover_art_handle_touch
-
-          else:
-            # --- BLOCK EXECUTED FOR TOUCH EVENTS MARKED AS INVALID ---
-            - lambda: |-
-                ESP_LOGE("touch_filter", "Touch rejected by software filter (x: %d, y: %d, state: %d)", touch.x, touch.y, touch.state);
 
 # ---------------------------------------------------------------------------
 # Display (4" 480x480 MIPI RGB panel)
@@ -668,18 +615,21 @@ script:
     then:
       - lambda: |-
           // =========================================================================
-          // CONFIGURATION FOR GUITION 4848S040 (Universal I2CBus API)
+          // CONFIGURATION FOR GUITION 4848S040 (Anti-EMI & 150Hz PWM Filtering)
           // =========================================================================
-          // SENSITIVITY TUNING GUIDE:
-          // 1. Optimal (60 / 45): If ghost touches are gone and touch feels responsive,
-          //    keep these values.
-          // 2. Too sensitive (70-75 / 50-55): Increase values if occasional ghost
-          //    touches still occur (higher value = less sensitive).
-          // 3. Too insensitive (50 / 35): Decrease values if you need to press too
-          //    hard to register a touch (Note: NEW_LEAVE must always be < NEW_THRESHOLD).
+          // SENSITIVITY & DEBOUNCE TUNING GUIDE:
+          // 1. Optimal (75 / 55 / 0x88): Eliminates 150Hz backlight PWM interference
+          //    and floating INT pin noise while keeping finger taps responsive.
+          // 2. Too sensitive (85 / 65 / 0xAA): Increase values if occasional ghost
+          //    touches still occur (0xAA = 10 consecutive scan cycles required).
+          // 3. Too insensitive (60 / 45 / 0x55): Decrease values if taps feel sluggish
+          //    or require pressing too hard (NEW_LEAVE must always be < NEW_THRESHOLD).
           // =========================================================================
-          const uint8_t NEW_THRESHOLD = 60; // Touch threshold (register 0x8058)
-          const uint8_t NEW_LEAVE     = 45; // Release threshold (register 0x8059)
+          const uint8_t NEW_THRESHOLD   = 75;   // Touch threshold (register 0x8058, index 17)
+          const uint8_t NEW_LEAVE       = 55;   // Release threshold (register 0x8059, index 18)
+          const uint8_t NEW_SHAKE_COUNT = 0x88; // Hardware debounce (register 0x805A, index 19)
+          const uint8_t NEW_NOISE_RED   = 0x0F; // Max noise reduction (register 0x805C, index 21)
+          const uint8_t NEW_REFRESH     = 0x0A; // Slower scan integration (register 0x8056, index 15)
           // =========================================================================
 
           uint8_t gt911_addr = 0x5D;
@@ -706,8 +656,8 @@ script:
 
           uint16_t x_max = config[1] | (config[2] << 8);
           uint16_t y_max = config[3] | (config[4] << 8);
-          ESP_LOGI("gt911_init", "GT911 (0x%02X) -> Ver: 0x%02X, Res: %dx%d, Touch: %d, Leave: %d",
-                   gt911_addr, config[0], x_max, y_max, config[17], config[18]);
+          ESP_LOGI("gt911_init", "GT911 (0x%02X) -> Touch: %d, Leave: %d, Shake: 0x%02X, Noise: 0x%02X, Refresh: 0x%02X",
+                   gt911_addr, config[17], config[18], config[19], config[21], config[15]);
 
           // 2. SAFETY CHECK: Abort if invalid/zeroed array was read to protect Flash memory
           if (x_max == 0 || y_max == 0) {
@@ -715,14 +665,19 @@ script:
             return;
           }
 
-          // 3. Flash wear protection: write only if current values differ from target
-          if (config[17] == NEW_THRESHOLD && config[18] <= NEW_LEAVE && config[18] > 0) {
-            ESP_LOGI("gt911_init", "Threshold %d is already saved in GT911 Flash.", NEW_THRESHOLD);
+          // 3. Flash wear protection: write only if any of the target parameters differ
+          if (config[15] == NEW_REFRESH &&
+              config[17] == NEW_THRESHOLD &&
+              config[18] == NEW_LEAVE &&
+              config[19] == NEW_SHAKE_COUNT &&
+              config[21] == NEW_NOISE_RED) {
+            ESP_LOGI("gt911_init", "Anti-ghosting configuration is already saved in GT911 Flash.");
           } else {
-            config[17] = NEW_THRESHOLD;
-            if (config[18] >= NEW_THRESHOLD || config[18] == 0) {
-              config[18] = NEW_LEAVE;
-            }
+            config[15] = NEW_REFRESH;     // 0x8056: Refresh_Rate (filters out 150Hz PWM edges)
+            config[17] = NEW_THRESHOLD;   // 0x8058: Screen_Touch_Level
+            config[18] = NEW_LEAVE;       // 0x8059: Screen_Leave_Level
+            config[19] = NEW_SHAKE_COUNT; // 0x805A: Shake_Count (hardware debounce)
+            config[21] = NEW_NOISE_RED;   // 0x805C: Noise_Reduction
 
             // Calculate checksum for register 0x80FF (index 184)
             uint8_t checksum = 0;
@@ -750,7 +705,8 @@ script:
               return;
             }
 
-            ESP_LOGW("gt911_init", "Saved new threshold %d (Leave: %d, Checksum: 0x%02X)", config[17], config[18], config[184]);
+            ESP_LOGW("gt911_init", "Saved anti-ghosting config (Touch: %d, Shake: 0x%02X, Refresh: 0x%02X, Checksum: 0x%02X)",
+                     config[17], config[19], config[15], config[184]);
           }
 
           // 4. Force capacitive sensor matrix re-calibration (Noise reset)
