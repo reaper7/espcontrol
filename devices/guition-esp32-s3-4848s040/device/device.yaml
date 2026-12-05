@@ -666,11 +666,12 @@ script:
                         - lvgl.display.set_rotation: 180
       - script.execute: camera_screensaver_request_image
 
+script:
   - id: touch_threshold
     then:
       - lambda: |-
           // =========================================================================
-          // CONFIGURATION FOR GUITION 4848S040 (ESP-IDF write_readv)
+          // CONFIGURATION FOR GUITION 4848S040 (Uniwersalne API I2CBus)
           // =========================================================================
           const uint8_t NEW_THRESHOLD = 60; // Próg dotyku (0x8058)
           const uint8_t NEW_LEAVE     = 45; // Próg puszczenia (0x8059)
@@ -679,15 +680,16 @@ script:
           uint8_t gt911_addr = 0x5D;
           uint8_t config[186] = {0};
 
-          // Pomocnicza funkcja do bezpiecznego odczytu bloku danych przez write_readv
+          // Pomocnicza funkcja odczytująca blok danych (write z stop=false + read)
           auto read_block = [&](uint8_t addr, uint16_t start_reg, uint8_t *dest, size_t len) -> bool {
             uint8_t reg[2] = {(uint8_t)(start_reg >> 8), (uint8_t)(start_reg & 0xFF)};
-            esphome::i2c::WriteBuffer wb = {reg, 2};
-            esphome::i2c::ReadBuffer rb = {dest, len};
-            return id(bus_a).write_readv(addr, &wb, 1, &rb, 1) == esphome::i2c::ERROR_OK;
+            if (id(bus_a).write(addr, reg, 2, false) != esphome::i2c::ERROR_OK) {
+              return false;
+            }
+            return id(bus_a).read(addr, dest, len) == esphome::i2c::ERROR_OK;
           };
 
-          // 1. Odczyt w 2 blokach po 93 bajty (omija limit 128B bufora sprzętowego ESP-IDF)
+          // 1. Odczyt w 2 blokach po 93 bajty (mieści się w 128B bufora sprzętowego ESP32)
           if (!read_block(0x5D, 0x8047, &config[0], 93) || !read_block(0x5D, 0x8047 + 93, &config[93], 93)) {
             if (read_block(0x14, 0x8047, &config[0], 93) && read_block(0x14, 0x8047 + 93, &config[93], 93)) {
               gt911_addr = 0x14;
