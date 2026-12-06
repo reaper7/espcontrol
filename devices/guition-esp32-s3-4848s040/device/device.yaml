@@ -296,9 +296,11 @@ light:
                           espcontrol::DisplayMode::DISPLAY_OFF);
                   then:
                     - script.execute: screensaver_wake
+        - script.execute: gt911_recalibrate
     on_turn_off:
       then:
         - script.execute: display_backlight_handle_off
+        - script.execute: gt911_recalibrate
     on_state:
       then:
         - script.execute: display_backlight_handle_state
@@ -625,9 +627,9 @@ script:
           // 3. Too insensitive (60 / 45 / 0x55): Decrease values if taps feel sluggish
           //    or require pressing too hard (NEW_LEAVE must always be < NEW_THRESHOLD).
           // =========================================================================
-          const uint8_t NEW_THRESHOLD   = 75;   // Touch threshold (register 0x8058, index 17)
-          const uint8_t NEW_LEAVE       = 55;   // Release threshold (register 0x8059, index 18)
-          const uint8_t NEW_SHAKE_COUNT = 0x88; // Hardware debounce (register 0x805A, index 19)
+          const uint8_t NEW_THRESHOLD   = 85;   // Touch threshold (register 0x8058)
+          const uint8_t NEW_LEAVE       = 65;   // Release threshold (register 0x8059)
+          const uint8_t NEW_SHAKE_COUNT = 0xFF; // Max hardware debounce (0x805A): 15 scan cycles
           const uint8_t NEW_NOISE_RED   = 0x0F; // Max noise reduction (register 0x805C, index 21)
           const uint8_t NEW_REFRESH     = 0x0A; // Slower scan integration (register 0x8056, index 15)
           // =========================================================================
@@ -714,6 +716,25 @@ script:
           uint8_t reset_cmd[3] = {0x80, 0x40, 0x04};
           if (id(bus_a).write(gt911_addr, reset_cmd, 3, true) == esphome::i2c::ERROR_OK) {
             ESP_LOGI("gt911_init", "Successfully forced sensor matrix re-calibration!");
+          }
+
+  - id: gt911_recalibrate
+    mode: restart
+    then:
+      - delay: 50ms
+      - lambda: |-
+          // =========================================================================
+          // BASELINE CAPACITANCE RE-CALIBRATION (Command register 0x8040 = 0x04)
+          // Adapts GT911 noise floor after backlight PWM state changes (no Flash write)
+          // =========================================================================
+          uint8_t cmd[3] = {0x80, 0x40, 0x04};
+
+          if (id(bus_a).write(0x5D, cmd, 3, true) == esphome::i2c::ERROR_OK) {
+            ESP_LOGD("gt911_recal", "Re-calibrated GT911 baseline at 0x5D");
+          } else if (id(bus_a).write(0x14, cmd, 3, true) == esphome::i2c::ERROR_OK) {
+            ESP_LOGD("gt911_recal", "Re-calibrated GT911 baseline at 0x14");
+          } else {
+            ESP_LOGW("gt911_recal", "Failed to send re-calibration command to GT911");
           }
 
 select:
