@@ -21,6 +21,7 @@
 #include "page_modal_admission.h"
 #include "page_toggle_state.h"
 #include "timer_state_policy.h"
+#include "trigger_card_id.h"
 #include "weather_condition.h"
 #include "weather_reading_display.h"
 #include "wifi_qr_codec.h"
@@ -56,11 +57,7 @@ bool available(const PageEntityValue &value) {
 }
 PageEntityValue find(PageEntityStateRuntime &state,ConfigurationHandle handle,
                      std::string_view entity,std::string_view attribute={}) {
-  for(size_t ordinal=0;ordinal<state.dependency_count(handle);++ordinal) {
-    auto value=state.dependency(handle,ordinal);
-    if(value.entity==entity && value.attribute==attribute)return value;
-  }
-  return {};
+  return state.read_attribute(handle, entity, attribute);
 }
 }
 bool basic_card_is_forecast(const PageStore &store,CardId id) {
@@ -251,8 +248,9 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
     out.kind=BasicCardKind::ACTION;
     const bool local=type=="local"||action_card_local_action(config);
     out.ha_input = !local && type != "webhook" && type != "screensaver";
+    const bool trigger = uses_trigger_card_visuals(type, out.entity);
     out.push_feedback=type=="action"||local||type=="screensaver"||
-      (type=="push"&&out.entity.empty()&&(out.icon.empty()||out.icon=="Auto"));
+      (trigger&&(out.icon.empty()||out.icon=="Auto"));
     if(type=="action"||local) {
       if(out.icon.empty()||out.icon=="Auto")out.icon=local?"Gesture Tap":"Flash";
       if(out.label.empty()) {
@@ -265,7 +263,7 @@ bool prepare_basic_card(const PageStore& store, CardId id, BasicCardDefinition& 
       }
     } else if(type=="screensaver") {
       out.label={};out.default_label="Screensaver";out.icon="Monitor";
-    } else if(type=="push"&&out.entity.empty()) {
+    } else if(trigger) {
       if(out.label.empty())out.default_label="Push";
       if(out.icon.empty()||out.icon=="Auto")out.icon="Gesture Tap";
     }
@@ -958,11 +956,14 @@ BasicCardState read_basic_card(
       result.label = "--";
     else if (!card.label.empty())
       result.label = card.label;
-    else if (!card.access.command &&
-             find(state, handle, card.entity, "friendly_name").status == PageEntityStatus::AVAILABLE)
-      result.label =
-          find(state, handle, card.entity, "friendly_name").value.substr(0, HA_FRIENDLY_NAME_MAX_LEN);
     else {
+      if (!card.access.command) {
+        const auto name = find(state, handle, card.entity, "friendly_name");
+        if (name.status == PageEntityStatus::AVAILABLE) {
+          result.label = name.value.substr(0, HA_FRIENDLY_NAME_MAX_LEN);
+          return result;
+        }
+      }
       const auto* caption = translate ? translate(card.default_label) : nullptr;
       result.label = caption ? caption : card.default_label;
     }
