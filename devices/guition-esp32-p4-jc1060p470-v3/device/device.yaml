@@ -30,7 +30,6 @@ esp32:
     # incompletely in ESPHome containers and then fail while creating .bin files.
     #platform_version: 55.03.37
     advanced:
-      enable_idf_experimental_features: true
       execute_from_psram: true
       disable_vfs_support_termios: false
       disable_vfs_support_select: false
@@ -186,6 +185,9 @@ ota:
         - script.wait: show_update_writing
     on_end:
       then:
+        - script.execute:
+            id: record_firmware_install
+            from_channel: false
         - globals.set:
             id: firmware_update_complete_pending
             value: 'true'
@@ -200,6 +202,9 @@ ota:
         - script.wait: show_update_writing
     on_end:
       then:
+        - script.execute:
+            id: record_firmware_install
+            from_channel: true
         - globals.set:
             id: firmware_update_complete_pending
             value: 'true'
@@ -433,9 +438,6 @@ lvgl:
   displays: my_display
   rotation: 180
   byte_order: little_endian
-  touchscreens:
-    - touchscreen_id: my_touchscreen
-      long_press_time: 3s
 
 script:
   - id: apply_screen_rotation

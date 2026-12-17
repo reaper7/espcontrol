@@ -27,7 +27,6 @@ esp32:
     # incompletely in ESPHome containers and then fail while creating .bin files.
     #platform_version: 55.03.37
     advanced:
-      enable_idf_experimental_features: true
       execute_from_psram: true
       disable_vfs_support_termios: false
       disable_vfs_support_select: false
@@ -127,6 +126,9 @@ esphome:
   friendly_name: ${friendly_name}
   build_flags:
     - "-Wno-deprecated-declarations"
+    # Avoid the ESP-IDF 6.1.1 startup cache fault on production P4 silicon.
+    - "-DESPCONTROL_P4_V3_CACHE_STARTUP_WORKAROUND=1"
+    - "-Wl,--undefined=espcontrol_p4_v3_restore_cache_arbitration"
     # Force cached ESPHome objects to rebuild after the 2026.5
     # core/scheduler/watchdog changes; stale 2026.4 objects can boot-loop.
     - "-DESPCONTROL_ESPHOME_2026_5_REBUILD=1"
@@ -218,6 +220,9 @@ ota:
         - script.wait: show_update_writing
     on_end:
       then:
+        - script.execute:
+            id: record_firmware_install
+            from_channel: false
         - globals.set:
             id: firmware_update_complete_pending
             value: 'true'
@@ -232,6 +237,9 @@ ota:
         - script.wait: show_update_writing
     on_end:
       then:
+        - script.execute:
+            id: record_firmware_install
+            from_channel: true
         - globals.set:
             id: firmware_update_complete_pending
             value: 'true'
@@ -592,9 +600,6 @@ lvgl:
   displays: my_display
   rotation: 90
   byte_order: little_endian
-  touchscreens:
-    - touchscreen_id: my_touchscreen
-      long_press_time: 3s
 
 script:
   - id: apply_screen_rotation

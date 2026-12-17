@@ -185,6 +185,9 @@ ota:
         - script.wait: show_update_writing
     on_end:
       then:
+        - script.execute:
+            id: record_firmware_install
+            from_channel: false
         - globals.set:
             id: firmware_update_complete_pending
             value: 'true'
@@ -202,6 +205,9 @@ ota:
         - script.wait: show_update_writing
     on_end:
       then:
+        - script.execute:
+            id: record_firmware_install
+            from_channel: true
         - globals.set:
             id: firmware_update_complete_pending
             value: 'true'
@@ -292,8 +298,9 @@ light:
               - if:
                   condition:
                     lambda: |-
-                      return id(espcontrol_app).display().current_mode_is(
-                          espcontrol::DisplayMode::DISPLAY_OFF);
+                      const auto &controller = id(espcontrol_app).display();
+                      return controller.current_mode_is(espcontrol::DisplayMode::DISPLAY_OFF) &&
+                             !controller.target_mode_is(espcontrol::DisplayMode::ACTIVE);
                   then:
                     - script.execute: screensaver_wake
         - script.execute: gt911_recalibrate
@@ -538,9 +545,6 @@ lvgl:
     - lambda: id(my_display).end_frame();
   displays: my_display
   rotation: 180
-  touchscreens:
-    - touchscreen_id: my_touchscreen
-      long_press_time: 3s
 
 script:
   - id: relay_1_push

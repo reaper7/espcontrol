@@ -15,6 +15,7 @@
 #include "external_memory_allocator.h"
 #include "espcontrol_app_core.h"
 #include "home_assistant_transport_runtime.h"
+#include "interaction_trace.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
@@ -184,7 +185,7 @@ inline void ha_log_subscription_diagnostics(const char *stage) {
   size_t psram_free = 0;
 #ifdef USE_API_HOMEASSISTANT_STATES
   if (ha_api_available()) {
-    upstream_subscriptions = esphome::api::global_api_server->get_state_subs().size();
+    upstream_subscriptions = espcontrol::ha::upstream_subscription_count();
   }
 #endif
 #ifdef ESP_PLATFORM
@@ -298,11 +299,41 @@ inline void ha_action_add_entity(esphome::api::HomeassistantActionRequest &req,
   ha_action_add_data(req, "entity_id", entity_id.c_str());
 }
 
+// Leave background forecast reads queued while the touch fixture owns action dispatch.
+inline bool ha_timing_fixture_active() {
+#ifdef ESP_PLATFORM
+  const auto &trace = espcontrol::interaction_trace();
+  return trace.synthetic && trace.window_ms && trace.active(lv_tick_get());
+#else
+  return false;
+#endif
+}
+
 inline bool ha_action_send(esphome::api::HomeassistantActionRequest &req) {
   if (!ha_api_state_connected()) return false;
   if (!ha_internal_heap_available("Home Assistant action",
                                   HA_ACTION_INTERNAL_FREE_MIN_BYTES,
                                   HA_ACTION_INTERNAL_LARGEST_MIN_BYTES)) return false;
+#ifdef ESP_PLATFORM
+  auto &trace = espcontrol::interaction_trace();
+  if (trace.synthetic && trace.window_ms) {
+    const auto now = lv_tick_get();
+    if (trace.active(now)) {
+      const auto view = [](const auto &field) {
+        return std::string_view(field.progmem_ptr(), field.size());
+      };
+      const auto service = view(req.service);
+      std::string_view entity;
+      bool direct = !req.is_event && req.data_template.empty() && req.variables.empty();
+      for (const auto &entry : req.data) {
+        const auto key = view(entry.key);
+        if (key == "entity_id" && entity.empty()) entity = view(entry.value);
+        else if (key != "value" || service != "input_number.set_value") direct = false;
+      }
+      if (!trace.allow_action(now, service, entity, direct)) return false;
+    }
+  }
+#endif
   esphome::api::global_api_server->send_homeassistant_action(req);
   return true;
 }
@@ -331,17 +362,33 @@ inline bool ha_send_entity_action(const std::string &entity_id,
   return ha_action_send(req);
 }
 
+#ifdef ESPCONTROL_SDK_HA_ACTION_IDS
+inline uint32_t ha_next_sdk_action_response_call_id() {
+  auto *server = esphome::api::global_api_server;
+  return server ? server->next_action_response_call_id() : 0;
+}
+#endif
+
 inline bool ha_register_action_response_callback(uint32_t call_id,
                                                  HomeAssistantActionResponseCallback callback) {
   if (!ha_api_available() || call_id == 0) return false;
-  esphome::api::global_api_server->register_action_response_callback(call_id, callback);
+#ifdef ESPCONTROL_SDK_HA_ACTION_IDS
+  // EspControl registers before sending and handles send failure synchronously.
+  esphome::api::global_api_server->register_action_response_callback(call_id, true, std::move(callback));
+#else
+  esphome::api::global_api_server->register_action_response_callback(call_id, std::move(callback));
+#endif
   return true;
 }
 
 inline bool ha_cancel_action_response_callback(uint32_t call_id, const char *error_message = "cancelled") {
   if (!ha_api_available() || call_id == 0) return false;
-  esphome::api::global_api_server->handle_action_response(
-    call_id, false, esphome::StringRef(error_message ? error_message : "cancelled"));
+  const esphome::StringRef message(error_message ? error_message : "cancelled");
+#if defined(ESPCONTROL_SDK_HA_ACTION_IDS) && defined(USE_API_HOMEASSISTANT_ACTION_RESPONSES_JSON)
+  esphome::api::global_api_server->handle_action_response(call_id, false, message, nullptr, 0);
+#else
+  esphome::api::global_api_server->handle_action_response(call_id, false, message);
+#endif
   return true;
 }
 

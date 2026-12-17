@@ -163,7 +163,11 @@ def test_release_workflow_uses_current_ota_output() -> None:
     assert legacy_copy not in workflow, "release workflow still packages the obsolete firmware.bin output"
     assert "types: [published]" not in workflow, "public releases must not start an incomplete firmware build"
     assert "required: true" in workflow, "release workflow must require an explicit draft tag"
-    assert "scripts/firmware_release.py verify-draft" in workflow
+    build_jobs, publish_job = workflow.split("\n  publish:\n", 1)
+    assert "scripts/firmware_release.py verify-draft" not in build_jobs
+    assert publish_job.index("scripts/firmware_release.py verify-draft") < publish_job.index(
+        "scripts/firmware_release.py publish-draft"
+    ), "the publishing job must verify the private draft before uploading firmware"
     assert "scripts/firmware_release.py generate-release-manifest" in workflow
     assert "scripts/firmware_release.py verify-release-manifest" in workflow
     assert "scripts/firmware_release.py verify-bundle" in workflow
@@ -199,18 +203,24 @@ def test_device_matrix_sparse_checkouts_include_product_model() -> None:
         "product/v2/translations/strings.*.txt",
         "product/v2/product_compatibility.json",
     )
-    for workflow_path in (FIRMWARE_COMPILE_WORKFLOW, NIGHTLY_FIRMWARE_WORKFLOW):
-        workflow = workflow_path.read_text(encoding="utf-8")
-        for required_path in required_paths:
-            assert required_path in workflow, (
-                f"{workflow_path.name} sparse device-matrix checkout is missing {required_path}"
-            )
+    nightly = NIGHTLY_FIRMWARE_WORKFLOW.read_text(encoding="utf-8")
+    assert "uses: ./.github/workflows/release.yml" in nightly
+    assert "nightly: true" in nightly
+    workflow = FIRMWARE_COMPILE_WORKFLOW.read_text(encoding="utf-8")
+    for required_path in required_paths:
+        assert required_path in workflow, (
+            f"{FIRMWARE_COMPILE_WORKFLOW.name} sparse device-matrix checkout is missing {required_path}"
+        )
 
 
 def test_pages_excludes_draft_prereleases() -> None:
     workflow = PAGES_WORKFLOW.read_text(encoding="utf-8")
     assert "select((.draft | not) and .prerelease)" in workflow
     assert "select(.prerelease)" not in workflow
+    assert 'select((.draft | not) and .prerelease and (.tag_name | startswith("v0.0.0-nightly.") | not))' in workflow
+    assert 'stage_channel stable "$STABLE_TAG"' in workflow
+    assert 'stage_channel nightly "$nightly_tag"' in workflow
+    assert 'workflows: ["Build Release", "Nightly Firmware"]' in workflow
     assert "actions: read" in workflow
     assert "name: Download verified release web assets" in workflow
     assert "run-id: ${{ github.event.workflow_run.id }}" in workflow

@@ -535,8 +535,12 @@ inline std::string weather_forecast_response_template(const std::string &entity_
 }
 
 inline uint32_t next_weather_forecast_call_id() {
+#ifdef ESPCONTROL_SDK_HA_ACTION_IDS
+  return ha_next_sdk_action_response_call_id();
+#else
   static uint32_t call_id = 1;
   return call_id++;
+#endif
 }
 
 inline WeatherForecastPendingRequest *weather_forecast_pending_requests() {
@@ -930,7 +934,7 @@ inline void request_weather_forecast_entity(const std::string &entity_id,
 
 inline void weather_forecast_send_next_queued() {
   if (espcontrol::pooled_application_selected()) return;
-  if (!weather_forecast_actions_ready() || weather_forecast_any_pending()) return;
+  if (ha_timing_fixture_active() || !weather_forecast_actions_ready() || weather_forecast_any_pending()) return;
   weather_forecast_enqueue_due_retries();
   std::string entity_id;
   std::string day;
