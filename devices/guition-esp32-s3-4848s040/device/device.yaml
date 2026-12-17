@@ -298,8 +298,9 @@ light:
               - if:
                   condition:
                     lambda: |-
-                      return id(espcontrol_app).display().current_mode_is(
-                          espcontrol::DisplayMode::DISPLAY_OFF);
+                      const auto &controller = id(espcontrol_app).display();
+                      return controller.current_mode_is(espcontrol::DisplayMode::DISPLAY_OFF) &&
+                             !controller.target_mode_is(espcontrol::DisplayMode::ACTIVE);
                   then:
                     - script.execute: screensaver_wake
         - script.execute: gt911_recalibrate
@@ -525,9 +526,6 @@ lvgl:
     - lambda: id(my_display).end_frame();
   displays: my_display
   rotation: 180
-  touchscreens:
-    - touchscreen_id: my_touchscreen
-      long_press_time: 3s
 
 script:
   - id: relay_1_push
