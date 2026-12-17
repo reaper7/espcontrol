@@ -298,10 +298,10 @@ light:
               - if:
                   condition:
                     lambda: |-
-                      const auto &controller = id(espcontrol_app).display();
-                      return controller.current_mode_is(espcontrol::DisplayMode::DISPLAY_OFF) &&
-                             !controller.target_mode_is(espcontrol::DisplayMode::ACTIVE);
+                      return id(espcontrol_app).display().current_mode_is(
+                          espcontrol::DisplayMode::DISPLAY_OFF);
                   then:
+                    - script.execute: wake_touch_guard
                     - script.execute: screensaver_wake
         - script.execute: gt911_recalibrate
     on_turn_off:
@@ -743,6 +743,34 @@ script:
           } else {
             ESP_LOGW("gt911_recal", "Failed to send re-calibration command to GT911");
           }
+
+  - id: wake_touch_guard
+    mode: restart
+    then:
+      - lambda: |-
+          // =========================================================================
+          // WAKE-UP ACCIDENTAL TAP GUARD (500ms LVGL pointer lockout)
+          // Prevents the wake-up touch (or any transient EMI spike during backlight
+          // turn-on) from triggering main-screen buttons like blinds or lights.
+          // =========================================================================
+          lv_indev_t *indev = lv_indev_get_next(nullptr);
+          while (indev != nullptr) {
+            if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+              lv_indev_enable(indev, false);
+            }
+            indev = lv_indev_get_next(indev);
+          }
+          ESP_LOGD("wake_guard", "LVGL touch locked for 500ms during screen wake-up");
+      - delay: 500ms
+      - lambda: |-
+          lv_indev_t *indev = lv_indev_get_next(nullptr);
+          while (indev != nullptr) {
+            if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+              lv_indev_enable(indev, true);
+            }
+            indev = lv_indev_get_next(indev);
+          }
+          ESP_LOGD("wake_guard", "LVGL touch unlocked");
 
 select:
   - platform: template
