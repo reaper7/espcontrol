@@ -167,6 +167,9 @@ export interface AppState {
   clockOverlaySupported: boolean;
   screensaverMetadataEntity: string;
   metadataOverlayOn: boolean;
+  slideshowProgressOn: boolean;
+  slideshowProgressSupported: boolean;
+  slideshowProgressSource: string;
   screensaverCameraImageMode: string;
   screensaverCameraDimming: number;
   screensaverCameraDimmingSupported: boolean;
@@ -256,6 +259,7 @@ export interface AppState {
   sunset: string;
   firmwareVersion: string;
   firmwareLatestVersion: string;
+  firmwareLatestReleaseDate: string;
   firmwareUpdateState: string;
   firmwareReleaseUrl: string;
   firmwareChecking: boolean;
