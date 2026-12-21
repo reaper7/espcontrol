@@ -436,8 +436,9 @@ touchscreen:
           condition:
             lambda: |-
               // =========================================================================
-              // STRICT ANTI-GHOSTING FILTER (Active 24/7 - both when screen is ON and OFF)
-              // Requires 3 consecutive valid samples + 80ms hold time to trigger wake or action.
+              // STRICT SPATIAL & TEMPORAL ANTI-GHOSTING FILTER (24/7)
+              // 1. Requires 3 consecutive samples within a 25px radius (blocks random EMI jumps)
+              // 2. Requires 90ms continuous hold time
               // =========================================================================
               static int buf_x[3] = {0, 0, 0};
               static int buf_y[3] = {0, 0, 0};
@@ -448,9 +449,10 @@ touchscreen:
 
               const int MAX_WIDTH  = 480;
               const int MAX_HEIGHT = 480;
-              const uint32_t MIN_DEBOUNCE_TIME = 80;  // Minimum hold time in ms (blocks short spikes)
-              const uint32_t RESET_TIMEOUT     = 120; // Reset buffer if finger lifted > 120ms
-              const uint32_t COOLDOWN_TIME     = 300; // Prevent double-triggering
+              const int MAX_JITTER = 25;              // Max pixel spread across 3 samples
+              const uint32_t MIN_DEBOUNCE_TIME = 90;  // Minimum hold time in ms
+              const uint32_t RESET_TIMEOUT     = 120; // Reset buffer if lifted > 120ms
+              const uint32_t COOLDOWN_TIME     = 350; // Prevent double-triggering
 
               uint32_t now = millis();
 
@@ -466,7 +468,7 @@ touchscreen:
               }
               last_touch_time = now;
 
-              // 3. Collect 3 consecutive samples for stability
+              // 3. Collect 3 consecutive samples
               buf_x[0] = buf_x[1]; buf_x[1] = buf_x[2]; buf_x[2] = touch.x;
               buf_y[0] = buf_y[1]; buf_y[1] = buf_y[2]; buf_y[2] = touch.y;
               if (sample_count < 3) {
@@ -474,7 +476,18 @@ touchscreen:
                 return false;
               }
 
-              // 4. Enforce minimum hold duration and cooldown
+              // 4. Spatial stability check: reject random EMI coordinate jumps
+              int dx01 = abs(buf_x[2] - buf_x[1]);
+              int dy01 = abs(buf_y[2] - buf_y[1]);
+              int dx02 = abs(buf_x[2] - buf_x[0]);
+              int dy02 = abs(buf_y[2] - buf_y[0]);
+              if (dx01 > MAX_JITTER || dy01 > MAX_JITTER || dx02 > MAX_JITTER || dy02 > MAX_JITTER) {
+                sample_count = 1;
+                touch_start_time = now;
+                return false;
+              }
+
+              // 5. Enforce minimum hold duration and cooldown
               if ((now - touch_start_time < MIN_DEBOUNCE_TIME) || (now - last_accepted_time < COOLDOWN_TIME)) {
                 return false;
               }
@@ -490,6 +503,7 @@ touchscreen:
                              espcontrol::DisplayMode::DISPLAY_OFF) ||
                            !id(display_backlight).current_values.is_on();
                 then:
+                  - script.execute: wake_touch_guard
                   - script.execute: screensaver_wake
                   - script.execute: cover_art_handle_touch
                 else:
@@ -639,8 +653,8 @@ script:
           // 2. Too sensitive (105 / 80): Increase threshold if any ghost touch occurs.
           // 3. Too insensitive (80 / 60): Decrease threshold if finger taps require too much pressure.
           // =========================================================================
-          const uint8_t NEW_THRESHOLD   = 95;   // High touch threshold (register 0x8058, index 17)
-          const uint8_t NEW_LEAVE       = 70;   // Release threshold (register 0x8059, index 18)
+          const uint8_t NEW_THRESHOLD   = 108;  // High touch threshold (register 0x8058, index 17)
+          const uint8_t NEW_LEAVE       = 80;   // Release threshold (register 0x8059, index 18)
           const uint8_t NEW_SHAKE_COUNT = 0xFF; // Max hardware debounce (register 0x805A, index 19): 15 cycles
           const uint8_t NEW_NOISE_RED   = 0x0F; // Max noise reduction (register 0x805C, index 21)
           const uint8_t NEW_REFRESH     = 0x0A; // Slower scan integration (register 0x8056, index 15)
@@ -750,23 +764,25 @@ script:
     then:
       - lambda: |-
           // =========================================================================
-          // WAKE-UP ACCIDENTAL TAP GUARD (500ms LVGL pointer lockout)
-          // Prevents the wake-up touch (or any transient EMI spike during backlight
-          // turn-on) from triggering main-screen buttons like blinds or lights.
+          // WAKE-UP ACCIDENTAL TAP GUARD (600ms LVGL pointer reset & lockout)
+          // Resets any in-progress touch state in LVGL so releasing the finger
+          // after waking the screen never fires a delayed CLICK event.
           // =========================================================================
           lv_indev_t *indev = lv_indev_get_next(nullptr);
           while (indev != nullptr) {
             if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+              lv_indev_reset(indev, nullptr);
               lv_indev_enable(indev, false);
             }
             indev = lv_indev_get_next(indev);
           }
-          ESP_LOGD("wake_guard", "LVGL touch locked for 500ms during screen wake-up");
-      - delay: 500ms
+          ESP_LOGD("wake_guard", "LVGL touch reset & locked for 600ms");
+      - delay: 600ms
       - lambda: |-
           lv_indev_t *indev = lv_indev_get_next(nullptr);
           while (indev != nullptr) {
             if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
+              lv_indev_reset(indev, nullptr);
               lv_indev_enable(indev, true);
             }
             indev = lv_indev_get_next(indev);
