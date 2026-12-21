@@ -57,6 +57,7 @@ function casesFromManifest() {
   const manifest = readManifest();
   const sharedFourInchSquareSlugs = new Set([
     "esp32-p4-86",
+    "esp32-p4-86-v3",
     "guition-esp32-s3-4848s040",
   ]);
   return Object.entries(manifest.devices || {}).map(([slug, device]) => {
@@ -1383,10 +1384,11 @@ async function assertConfiguratorEfficiency(browser, testCase) {
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
     });
+    await entity.click();
     finishOldSearch();
     const options = page.locator(".sp-entity-dropdown.sp-open .sp-entity-option");
     await options.first().waitFor();
-    assert.deepStrictEqual(searches, ["old", "desk"], "Superseded failures do not block the latest search");
+    assert.deepStrictEqual(searches, ["old", "desk"], "The latest typed search survives a superseded failure and a caret click");
     assert.deepStrictEqual(await options.locator(".sp-entity-option-name").allTextContents(), ["Desk", "Desk"]);
     assert.deepStrictEqual(await options.locator(".sp-entity-option-device").allTextContents(),
       ["Task Lamp", "Monitor Light"], "Duplicate names show their parent devices");
@@ -1397,17 +1399,49 @@ async function assertConfiguratorEfficiency(browser, testCase) {
     await entity.press("Escape");
     assert.equal(await options.count(), 0);
     assert(await entity.isVisible(), "Dismissing suggestions keeps the draft open");
+    await entity.fill("dismiss");
+    await entity.press("Escape");
+    assert(await entity.isVisible(), "Escape during a pending search keeps the editor open");
+    await page.waitForTimeout(250);
+    assert.deepStrictEqual(searches, ["old", "desk"], "Escape cancels a pending lookup");
     await entity.fill("pending");
     await entity.blur();
     await page.waitForTimeout(250);
     assert.deepStrictEqual(searches, ["old", "desk"], "Blur cancels a pending lookup");
 
-    await entity.focus();
     const list = page.locator(".sp-entity-dropdown.sp-open");
-    await list.locator(".sp-entity-catalog-error").waitFor();
+    const offline = page.waitForResponse(response => response.status() === 503 &&
+      new URL(response.url()).searchParams.get("query") === "");
+    await entity.focus();
+    assert.equal(await list.count(), 0, "No remembered list while checking availability");
+    await offline;
+    await list.getByText(
+      "EspControl Companion suggests related entities.",
+      { exact: true },
+    ).waitFor();
+    const setup = list.getByRole("button", { name: "Install", exact: true });
     assert.equal(await entity.inputValue(), "pending", "Browsing preserves the field value");
-    assert(await options.count() > 0, "Remembered choices remain when the integration is offline");
-    await list.getByText("Retry search", { exact: true }).click();
+    assert.equal(await options.count(), 0, "Offline entry has no remembered suggestions");
+    assert.equal(await list.getByRole("button").count(), 1);
+    assert.equal(await entity.getAttribute("aria-expanded"), "false");
+    await setup.evaluate(button => {
+      const open = window.open;
+      window.open = (...args) => {
+        window.open = open;
+        button.dataset.destination = JSON.stringify(args);
+        return null;
+      };
+    });
+    await setup.click();
+    assert.deepStrictEqual(JSON.parse(await setup.getAttribute("data-destination")),
+      ["https://github.com/jtenniswood/espcontrol-assistant", "_blank", "noopener,noreferrer"]);
+    await entity.press("Tab");
+    assert(await setup.evaluate(button => document.activeElement === button), "Setup is keyboard accessible");
+    await setup.press("Shift+Tab");
+    await entity.fill("light.manual");
+    await entity.blur();
+    assert.equal(await entity.inputValue(), "light.manual");
+    await entity.focus();
     await options.nth(24).waitFor();
     assert.equal(await list.locator("select").count(), 0, "The picker has no room filter");
     assert.equal(await list.getByRole("button", { name: "More results", exact: true }).count(), 0);
@@ -1438,10 +1472,12 @@ async function assertConfiguratorEfficiency(browser, testCase) {
     assert.deepStrictEqual(await list.locator(".sp-entity-area").allTextContents(), ["Hall", "Office", "No area"]);
     assert.equal(await options.last().textContent(), "Fixture 90");
     await entity.fill("office");
+    await list.waitFor();
     await list.locator(".sp-entity-catalog-status").waitFor({ state: "hidden" });
     assert.equal(await list.evaluate(el => el.scrollTop), 0);
     assert.equal(await options.count(), 48, "Search pagination keeps all results for the area");
     await entity.fill("reading corner");
+    await list.waitFor();
     await list.locator(".sp-entity-catalog-status").waitFor({ state: "hidden" });
     assert.equal(await options.count(), 1, "Search matches the Home Assistant device name");
     assert.deepStrictEqual(searches, ["old", "desk", "office", "office", "reading corner"]);
@@ -1688,21 +1724,21 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
   );
   assert.strictEqual(
     settingsPlacement.Idle?.section,
-    "Appearance",
-    `${label}: idle settings should be grouped with appearance controls`,
+    "Display",
+    `${label}: Idle should be grouped under Display`,
   );
   assert.strictEqual(
     settingsPlacement.Subpages?.index,
     settingsPlacement.Theme?.index + 1,
     `${label}: Subpages settings should appear immediately below Theme`,
   );
+  assert.strictEqual(settingsPlacement["Clock Bar"]?.section, "Display",
+    `${label}: Clock Bar should be grouped under Display`);
   assert.strictEqual(
-    settingsPlacement.Idle?.index,
-    settingsPlacement.Subpages?.index + 1,
-    `${label}: idle settings should appear immediately below Subpages`,
+    settingsPlacement["Clock Bar"]?.index,
+    settingsPlacement.Idle?.index + 1,
+    `${label}: Clock Bar should appear immediately below Idle`,
   );
-  assert.strictEqual(settingsPlacement["Clock Bar"]?.section, "Appearance",
-    `${label}: clock bar settings should be grouped with appearance controls`);
   assert.deepStrictEqual(await page.locator(".sp-nav [role='tab']").allTextContents(),
     ["Layout", "Screen", "System"], `${label}: System follows Screen in primary navigation`);
   await page.getByRole("tab", { name: "System", exact: true }).click();
@@ -2011,36 +2047,8 @@ async function assertSettingsPage(page, label, options = {}, posts = []) {
     assert(await cameraPanel.evaluate(panel => parseFloat(getComputedStyle(panel).borderTopWidth) > 0 && parseFloat(getComputedStyle(panel).paddingLeft) > 0), `${label}: camera panel has a visible border and inset padding`);
     for (const id of ["sp-set-screensaver-camera", "sp-set-screensaver-camera-image-mode", "sp-set-ss-clock-overlay", "sp-set-ss-metadata-overlay", "sp-set-screensaver-metadata"])
       assert.strictEqual(await cameraPanel.locator(`#${id}`).count(), 1, `${label}: ${id} belongs to the camera panel`);
-    const slideshowProgress = cameraPanel.locator("#sp-set-ss-slideshow-progress");
-    const slideshowProgressRow = slideshowProgress.locator("..").locator("..");
-    assert.strictEqual(await slideshowProgressRow.isVisible(), false,
-      `${label}: older firmware hides Slideshow Progress Ring`);
-    await page.evaluate(() => window.__seedEspState([
-      { id: "switch-screen_saver__slideshow_progress", state: "OFF", value: false },
-    ]));
-    assert.strictEqual(await slideshowProgressRow.isVisible(), false, `${label}: a regular camera hides the progress ring setting`);
-    await timerCamera.fill("image.garden");
-    await timerCamera.blur();
-    assert.strictEqual(await slideshowProgressRow.isVisible(), false, `${label}: an ordinary image hides the progress ring setting`);
-    await page.evaluate(() => window.__seedEspState([
-      { id: "text_sensor-camera_screensaver_slideshow_source", state: "image.hall_frame" },
-    ]));
-    assert.strictEqual(await slideshowProgressRow.isVisible(), false, `${label}: a different Companion image cannot expose the setting`);
-    await timerCamera.fill("image.hall_frame");
-    await timerCamera.blur();
-    assert(await slideshowProgressRow.isVisible(), `${label}: a detected Companion image offers Slideshow Progress Ring`);
-    assert.strictEqual(await slideshowProgress.isChecked(), false, `${label}: progress ring defaults off`);
-    const slideshowProgressPostStart = posts.length;
-    await slideshowProgressRow.locator(".sp-toggle").click();
-    await waitForPost(posts,
-      { domain: "switch", name: "screen_saver__slideshow_progress", action: "turn_on" },
-      `${label}: progress ring toggle enables the firmware overlay`, slideshowProgressPostStart);
-    await page.evaluate(() => window.__seedEspState([
-      { id: "text_sensor-screen_saver__slideshow_source", state: "" },
-    ]));
-    assert.strictEqual(await slideshowProgressRow.isVisible(), false, `${label}: clearing source detection hides the setting`);
-    await timerCamera.fill("camera.front_door");
-    await timerCamera.blur();
+    assert.strictEqual(await cameraPanel.locator("#sp-set-ss-slideshow-progress").count(), 0,
+      `${label}: the Companion owns the progress ring setting`);
     assert(await metadataRow.isVisible(), `${label}: Camera mode offers Display Metadata`);
     assert.strictEqual(await metadataInput.isVisible(), false, `${label}: disabled metadata hides its entity field`);
     const metadataPostStart = posts.length;
@@ -4020,11 +4028,15 @@ async function assertAllCardSettingsGrouped(page, posts, label) {
       for (const typeValue of typeOptions) {
         await typeSelect.selectOption(typeValue);
         await assertGrouped(`${cardOption.label} / ${typeValue || "default"}`);
-        if (cardOption.value === "weather" && typeValue) {
+        if (cardOption.value === "weather" && typeValue === "radar") {
+          assert.strictEqual(await cardSettings.count(), 1, `${label}: Radar groups its image options in Card Settings`);
+          assert.strictEqual(await cardSettings.locator('[id$="-image-label-toggle"]').count(), 1,
+            `${label}: Radar Card Settings should include Show Label`);
+        } else if (cardOption.value === "weather" && typeValue) {
           assert.strictEqual(
             await cardSettings.count(),
             0,
-            `${label}: Weather ${typeValue} forecast should not show empty Card Settings`,
+            `${label}: Weather ${typeValue} should omit empty Card Settings`,
           );
         }
       }
@@ -4726,6 +4738,54 @@ async function assertNumberActionRequiresValue(page, posts, label) {
     before,
     `${label}: closing the number action draft should not post`,
   );
+}
+
+async function assertClimateModalTabOrder(browser, testCase) {
+  const context = await browser.newContext({ viewport: testCase.viewport });
+  await installRoutes(context, testCase.slug);
+  const page = await context.newPage();
+  const posts = [];
+  page.on("request", request => {
+    if (request.method() === "POST") posts.push(postRecord(request.url()));
+  });
+  await installFakeEventSource(page);
+  const openEditor = async () => {
+    await page.locator('.sp-main [data-slot="3"]').click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
+    await page.getByRole("button", { name: "Modal Settings", exact: true }).click();
+  };
+  const order = () => page.locator(".sp-light-tab-row").evaluateAll(rows => rows.map(row => row.dataset.tab));
+  try {
+    await page.goto(`http://espcontrol.test/${testCase.slug}?events=1`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.__eventSources?.length > 0);
+    await page.evaluate(events => window.__seedEspState(events), seededEvents());
+    await page.getByRole("tab", { name: "Layout" }).click();
+    await openEditor();
+
+    const original = ["temperature", "mode", "preset", "fan", "swing", "horizontal_swing"];
+    assert.deepStrictEqual(await order(), original, "Climate tabs start in their default order");
+    const handle = await page.getByRole("button", { name: "Drag Fan", exact: true }).boundingBox();
+    const mode = await page.locator('.sp-light-tab-row[data-tab="mode"]').boundingBox();
+    const targetX = mode.x + 30;
+    const targetY = mode.y + 4;
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(targetX, targetY, { steps: 10 });
+    await page.mouse.move(targetX + 1, targetY);
+    await page.mouse.up();
+
+    const expected = ["temperature", "fan", "mode", "preset", "swing", "horizontal_swing"];
+    assert.deepStrictEqual(await order(), expected, "Dragging Fan places it before Mode");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForSelector(".sp-settings-overlay.sp-visible", { state: "hidden" });
+    await openEditor();
+    assert.deepStrictEqual(await order(), expected, "The dragged tab order persists after Save and reopen");
+    const saved = posts.findLast(post => post.name === "button_3_config");
+    assert(saved?.value.includes("climate_tabs=" + encodeURIComponent(expected.join("|"))),
+      "Save sends the dragged Climate tab order to the panel");
+  } finally {
+    await context.close();
+  }
 }
 
 async function assertMediaModalSettingsJourney(browser, testCase) {
@@ -5598,10 +5658,26 @@ async function assertEditSmoke(page, posts, errors) {
 
   await page.locator('.sp-main [data-slot="1"]').click();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const catalogRoute = "**/api/v1/ha/entities/search?*";
+  await page.route(catalogRoute, route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (!params.has("request_id")) {
+      return route.fulfill({ status: 202, json: { status: "pending", request_id: 1 } });
+    }
+    return route.fulfill({ json: {
+      protocol_version: 1,
+      entities: [
+        { entity_id: "light.kitchen", name: "Kitchen" },
+        { entity_id: "switch.hall", name: "Hall" },
+      ],
+      next_cursor: null,
+    } });
+  });
   const switchSuggestions = await entitySuggestionNames(page, "#sp-inp-entity", "light", "Kitchen");
   assert.deepStrictEqual(switchSuggestions, ["Kitchen"],
-    "Search by entity ID matches the compatible, recently used light and displays its name");
+    "Search by entity ID matches the light in the live catalog and displays its name");
   await page.locator("#sp-inp-entity").press("Escape");
+  await page.unroute(catalogRoute);
   await page
     .locator(".sp-settings-modal .sp-disclosure")
     .filter({ hasText: "Card Settings" })
@@ -7126,9 +7202,12 @@ async function assertNativeProfileJourney(browser, testCase, documentVersions = 
       waitUntil: "domcontentloaded",
     });
     await page.waitForSelector("#sp-app");
-    await page.waitForFunction(
-      () => window.__eventSources && window.__eventSources.length > 0,
-    );
+    await page.waitForFunction(() => window.__eventSources?.at(-1)?.readyState === 1);
+    if (testCase.exerciseInteractions) {
+      // Wait for the saved layout before seeding events that also render the grid.
+      // A late startup response would otherwise clear a newly selected empty slot.
+      await page.locator('.sp-main [data-slot="2"]').getByText("Energy", { exact: true }).waitFor();
+    }
     await seedNativeDocument(page, nativeState);
     if (testCase.exerciseInteractions) await assertGuestWifiSettings(page, testCase.name);
 
@@ -8534,8 +8613,13 @@ async function assertCardCurveSettings(browser, testCase) {
       const appearance = page.locator("#sp-settings .card").filter({ has: page.locator("#sp-set-card-curve") });
       if (!(await page.locator("#sp-set-card-curve").isVisible())) await appearance.locator(".card-header").click();
       await page.locator("#sp-set-card-curve").waitFor({ state: "visible" });
-      assert.deepStrictEqual(await page.locator("#sp-settings .card-header h3").allTextContents().then(titles => titles.slice(0, 4)),
-        ["Active Colour", "Card Style", "Theme", "Subpages"], "Subpages has its own Appearance section");
+      const headings = await page.locator("#sp-settings .sp-settings-status-title, #sp-settings .card-header h3").allTextContents();
+      const displayStart = headings.indexOf("Display");
+      const sleepStart = headings.indexOf("Sleep & Schedule");
+      assert.deepStrictEqual(headings.slice(0, displayStart),
+        ["Appearance", "Active Colour", "Card Style", "Theme", "Subpages"], "Appearance contains the appearance cards");
+      assert.deepStrictEqual(headings.slice(displayStart + 1, sleepStart).slice(-2),
+        ["Idle", "Clock Bar"], "Idle and Clock Bar are grouped under Display");
       assert.strictEqual(await page.locator("#sp-set-wallpaper, #sp-set-card-transparency, #sp-set-active-card-transparency").count(), 0,
         "wallpaper controls belong exclusively to the wallpaper PR");
     };
@@ -9386,8 +9470,7 @@ async function assertSensorSubpageEditor(browser) {
   const modal = page.locator(".sp-settings-modal");
   const sensor = modal.locator('input[id$="-sensor"]');
   const cardSettings = modal.getByRole("button", { name: "Card Settings", exact: true });
-  const numeric = modal.getByRole("button", { name: "Numeric", exact: true });
-  const text = modal.getByRole("button", { name: "Text", exact: true });
+  const display = modal.locator('select[id$="-sensor-type"]');
   const unit = modal.getByLabel("Unit", { exact: true });
   const fields = slot => {
     const value = nativeState.document.buttons[slot];
@@ -9409,7 +9492,7 @@ async function assertSensorSubpageEditor(browser) {
     await edit(1);
     assert.strictEqual(await sensor.inputValue(), "input_number.power", "legacy helper is still selected");
     await cardSettings.click();
-    await modal.getByLabel("Label", { exact: true }).fill("Power");
+    await modal.locator("#sp-inp-label").fill("Power");
     await save();
     await waitForNativeState(nativeState, () => fields(1)[1] === "Power", "Sensor helper saved");
     assert.strictEqual(fields(1)[0], "input_number.power", "older firmware can still read the saved entity");
@@ -9419,7 +9502,7 @@ async function assertSensorSubpageEditor(browser) {
     await modal.locator('select[id$="-subpage-kind"]').selectOption("sensor");
     await cardSettings.click();
     await sensor.fill("binary_sensor.door");
-    await text.and(modal.locator(".active")).waitFor();
+    assert.strictEqual(await display.inputValue(), "text");
     assert(!(await unit.isVisible()), "automatic Text mode hides numeric formatting");
     await save();
     await waitForNativeState(nativeState, () => fields(3)[7] === "text", "binary sensor default saved");
@@ -9427,10 +9510,11 @@ async function assertSensorSubpageEditor(browser) {
 
     await edit(3);
     await cardSettings.click();
-    await numeric.click();
+    assert.deepStrictEqual(await display.locator("option").allTextContents(), ["Numeric", "Time", "Text", "Icon"]);
+    await display.selectOption("numeric");
     await unit.waitFor();
     await sensor.fill("binary_sensor.window");
-    await numeric.and(modal.locator(".active")).waitFor();
+    assert.strictEqual(await display.inputValue(), "numeric");
     await save();
     await waitForNativeState(nativeState, () => fields(3)[4] === "binary_sensor.window", "explicit Numeric mode saved");
     assert.strictEqual(fields(3)[0], "binary_sensor.window", "changing the sensor also updates the old entity field");
@@ -11843,6 +11927,7 @@ async function assertEditableClockBar(browser, testCase) {
     if (editorCase) {
       await assertConfiguratorEfficiency(browser, editorCase);
       await assertEntityPickerSavesIds(browser, editorCase);
+      await assertClimateModalTabOrder(browser, editorCase);
     }
     await assertAiLayoutAccessSettings(browser, ACTIVE_CASES[0]);
     await assertClockBarSelectionDiscovery(browser);
